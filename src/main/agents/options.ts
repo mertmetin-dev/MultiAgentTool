@@ -8,6 +8,8 @@ export interface AgentDefinition {
   name: string
   provider: string
   model: string
+  // What the model is good for, so an orchestrator can choose.
+  description?: string
 }
 
 export interface PermissionRule {
@@ -29,6 +31,12 @@ export interface ProviderOptions {
   codeArgs: string[]
   // Permissions for code cards, when the tool takes them as settings instead of arguments.
   codeRules?: Pick<PermissionRule, 'allow' | 'deny'>
+  // What changes when an agent may not change the whole project.
+  limits: {
+    args: string[]
+    // Denied as well, because a build needs the finished work of all agents.
+    builds: string[]
+  }
   // Added to the prompt of code cards, for limits the tool does not explain to the agent itself.
   codeNote?: string
   // How to open and block what the user can choose in the settings. Without it, everything has to be blocked above.
@@ -36,7 +44,10 @@ export interface ProviderOptions {
 }
 
 export interface AgentOptions {
+  // Agents the user starts. Those of an orchestrator are counted separately.
   maxParallel: number
+  // Used until the user chooses something else in the settings.
+  orchestrator: { agent: string; maxAgents: number }
   mainFolder: string
   // Folder inside the main folder with one folder per project. All providers share it.
   projectsFolder: string

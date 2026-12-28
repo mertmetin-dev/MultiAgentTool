@@ -1,11 +1,13 @@
-import type { McpServer } from '../../shared/types'
+import type { McpServer, QuotaWindow } from '../../shared/types'
 import { get, getList, getNumber, getText, isObject, toReadableText } from './json'
-import { type AgentProvider, type AgentStreamParser, type AgentUpdate, TOOL_SERVER } from './provider'
+import type { ProviderOptions } from './options'
+import { type AgentProvider, type AgentRequest, type AgentStreamParser, type AgentUpdate, TOOL_SERVER } from './provider'
 import { addRules, getPermissionRules } from './rules'
 
 const AGENT_TOOLS = ['Agent', 'Task']
 const TOKEN_VARIABLE = 'MULTIAGENTTOOL_TOKEN'
 const UNREACHABLE = ['failed', 'needs-auth']
+const QUOTA_LINE = /^Current (session|week \(all models\)): (\d+)% used(?:.*resets (.+))?$/gm
 
 // Runs the installed Claude Code command. The tool signs in on its own; this app never reads its login.
 export const claudeProvider: AgentProvider = {
@@ -25,11 +27,13 @@ export const claudeProvider: AgentProvider = {
       ...(deny.length > 0 ? ['--disallowedTools', deny.join(',')] : [])
     ]),
     ...getServerPermissions(request.servers),
+    ...getLimits(request, options),
     ...(request.externalId === null ? [] : ['--resume', request.externalId])
   ],
   getEnvironment: (request) => ({ [TOKEN_VARIABLE]: request.tools.token }),
   getInput: addRules,
-  createParser: () => new ClaudeStreamParser()
+  createParser: () => new ClaudeStreamParser(),
+  quota: { args: ['-p', '/usage', '--output-format', 'json', '--no-session-persistence'], parse: parseUsage }
 }
 
 export class ClaudeStreamParser implements AgentStreamParser {
@@ -116,6 +120,17 @@ function getServerPermissions(servers: Record<string, McpServer>): string[] {
   return tools.length === 0 ? [] : ['--allowedTools', tools.join(',')]
 }
 
+// The mode in the arguments refuses every change that is not allowed here.
+function getLimits({ kind, writable, canBuild, orchestratorTools }: AgentRequest, { limits }: ProviderOptions): string[] {
+  const tools = orchestratorTools.flatMap((x) => ['--allowedTools', `mcp__${TOOL_SERVER}__${x}`])
+  return kind !== 'code' || writable === null ? tools : [
+    ...tools, ...limits.args,
+    // The path can be a file or a folder. It starts at the folder of the agent.
+    ...writable.flatMap((x) => ['--allowedTools', `Edit(/${x})`, `Edit(/${x}/**)`]),
+    ...(canBuild ? [] : ['--disallowedTools', ...limits.builds])
+  ]
+}
+
 // The agent goes on without a server it can not reach, so the user has to see that.
 function parseServers(root: unknown): AgentUpdate[] {
   return getList(root, 'mcp_servers')
@@ -184,6 +199,14 @@ function parseQuota(root: unknown): AgentUpdate[] {
           .map(([name, window]) => ({ name, utilization: getNumber(window, 'utilization') }))
       }]
     : []
+}
+
+// Written for people, so a changed text only means that nothing is known.
+function parseUsage(output: string): QuotaWindow[] {
+  const text = getText(JSON.parse(output), 'result') ?? ''
+  return [...text.matchAll(QUOTA_LINE)].map(([, window, percent, resets]) => ({
+    name: window === 'session' ? 'five_hour' : 'seven_day', utilization: Number(percent) / 100, ...(resets && { resets })
+  }))
 }
 
 // One run can report several results, because a finished background agent starts a new turn.

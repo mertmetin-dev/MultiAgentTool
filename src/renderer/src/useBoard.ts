@@ -11,6 +11,7 @@ export interface BoardActions {
   addCard(listId: number, title: string): Promise<boolean>
   move(cardId: number, listId: number, index: number): Promise<void>
   start(cardId: number, agentId: string, note: string): Promise<boolean>
+  orchestrate(cardId: number, note: string): Promise<boolean>
   // Starts a session without a card on the board and opens it.
   startNew(input: SessionInput): Promise<boolean>
   select(cardId: number): Promise<void>
@@ -25,6 +26,8 @@ export interface BoardActions {
   pickFolder(): Promise<string | null>
   setPermission(name: keyof Permissions, isOpen: boolean): Promise<boolean>
   setTool(server: string, tool: string, isOpen: boolean): Promise<boolean>
+  setOrchestrator(listId: number, agentId: string): Promise<boolean>
+  setMaxAgents(count: number): Promise<boolean>
   clearMessage(): void
 }
 
@@ -109,6 +112,7 @@ export function useBoard(): { state: BoardState; message: string; actions: Board
     // The agent should get what is written in the open card, not the version saved before.
     start: async (cardId, agentId, note) =>
       (await saveIfOpen(cardId)) && (await request(window.board.start(cardId, agentId, note))) !== null,
+    orchestrate: async (cardId, note) => (await saveIfOpen(cardId)) && (await request(window.board.orchestrate(cardId, note))) !== null,
     startNew: async (input) => {
       const started = await request(window.board.startNew(input))
       if (started) {
@@ -138,6 +142,8 @@ export function useBoard(): { state: BoardState; message: string; actions: Board
     },
     setPermission: async (name, isOpen) => (await request(window.board.setPermission(name, isOpen))) !== null,
     setTool: async (server, tool, isOpen) => (await request(window.board.setTool(server, tool, isOpen))) !== null,
+    setOrchestrator: async (listId, agentId) => (await request(window.board.setOrchestrator(listId, agentId))) !== null,
+    setMaxAgents: async (count) => (await request(window.board.setMaxAgents(count))) !== null,
     clearMessage: () => setMessage('')
   }
 

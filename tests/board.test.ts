@@ -13,6 +13,7 @@ import { BoardService } from '../src/main/board/boardService'
 import { BoardTools, type ToolAccess } from '../src/main/board/boardTools'
 import { Connections } from '../src/main/board/connections'
 import { Database } from '../src/main/board/database'
+import { OrchestratorStore } from '../src/main/board/orchestratorStore'
 import { PermissionStore } from '../src/main/board/permissions'
 import { ProjectContexts } from '../src/main/board/projectContexts'
 import { boardReducer, emptyBoard } from '../src/renderer/src/boardState'
@@ -46,9 +47,16 @@ beforeEach(async () => {
   const usage = '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}]}}}'
   const metered = writeScript('metered', `if [ "$2" = /usage ]; then\ncat > /dev/null\necho '${usage}'\nelse\n${ANSWER}\nfi`)
   const unmetered = writeScript('unmetered', `if [ "$2" = /usage ]; then\necho x >> '${root}/calls.txt'\nexit 1\nfi\n${ANSWER}`)
-  const commands = { quick, other: quick, where, slow, slow2: slow, slow3: slow, broken, metered, unmetered, missing: 'no-such-command-here' }
+  // Agents that work until the test lets them end, by the name of their card. The orchestrator also saves what it was told.
+  const wait = 'for i in $(seq 500); do [ -e "$1" ] && break; sleep 0.02; done; rm -f "$1"'
+  const worker = writeScript('worker', `input=$(cat)\nname=$(echo "$input" | sed -n 's/.*Task: \\([A-Z]\\).*/\\1/p' | tail -1)
+echo "$input" > '${root}/'$name.prompt\necho "$@" > '${root}/'$name.arguments\nset -- '${root}/'$name.end\n${wait}
+[ -e '${root}/fail' ] && { rm '${root}/fail'; echo broken >&2; exit 1; }\n${ANSWER}`)
+  const boss = writeScript('boss', `cat > '${root}/boss.prompt'\necho "$@" > '${root}/boss.arguments'\necho x >> '${root}/boss.turns'
+set -- '${root}/boss.end'\n${wait}\n${ANSWER}`)
+  const commands = { boss, worker, quick, other: quick, where, slow, slow2: slow, slow3: slow, broken, metered, unmetered, missing: 'no-such-command-here' }
   const names = Object.keys(commands)
-  const getProvider = (name: string) => name.endsWith('metered') ? { ...claudeProvider, quota: antigravityProvider.quota } : claudeProvider
+  const getProvider = (name: string) => name.endsWith('metered') ? { ...claudeProvider, quota: antigravityProvider.quota } : { ...claudeProvider, quota: undefined }
 
   const rule = (name: string) => ({
     open: { allow: [`open-${name}`], deny: [], note: '' }, blocked: { allow: [], deny: [`no-${name}`], note: '' }
@@ -56,13 +64,14 @@ beforeEach(async () => {
   const codePermissions = { deleteFiles: rule('delete'), commit: rule('commit'), push: rule('push') }
   const options: AgentOptions = {
     maxParallel: 2,
+    orchestrator: { agent: 'boss', maxAgents: 2 },
     mainFolder: join(root, 'main'),
     projectsFolder: 'Projects',
     codeFolders: [join(root, 'projects')],
     contextFiles: ['CLAUDE.md', 'MEMORY.md'],
     list: names.map((x) => ({ id: x, name: x, provider: x, model: 'test' })),
     providers: Object.fromEntries(Object.entries(commands).map(([name, command]) =>
-      [name, { name, color: '#000000', folder: name === 'quick' ? 'Claude' : 'Gemini', command, generalArgs: ['--general'], codeArgs: ['--code'], codeNote: 'Rules.', codePermissions }]))
+      [name, { name, color: '#000000', folder: name === 'quick' ? 'Claude' : 'Gemini', command, generalArgs: ['--general'], codeArgs: ['--code'], codeNote: 'Rules.', codePermissions, limits: { args: ['--limited'], builds: ['no-build'] } }]))
   }
 
   const folders = new AppFolders(join(root, 'data'))
@@ -73,11 +82,12 @@ beforeEach(async () => {
     create: (listId, input) => board.create(listId, input),
     proposeDecision: (cardId, listId, text) => board.proposeDecision(cardId, listId, text),
     getServers: () => connections.getServers(),
-    proposeConnection: (...proposal) => board.proposeConnection(...proposal)
+    proposeConnection: (...proposal) => board.proposeConnection(...proposal),
+    orchestrator: { describeTools: () => board.orchestrator.describeTools(), callTool: (...call) => board.orchestrator.callTool(...call) }
   })
   await tools.open()
   runner = new AgentRunner(db, options, Object.fromEntries(names.map((x) => [x, getProvider(x)])), folders, tools, connections, (x) => events.push(x))
-  board = new BoardService(db, runner, options, new ProjectContexts(options), connections, new PermissionStore(folders.permissions), (x) => events.push(x))
+  board = new BoardService(db, runner, options, new ProjectContexts(options), connections, new PermissionStore(folders.permissions), new OrchestratorStore(folders.orchestrator, options), (x) => events.push(x))
   board.addList('Demo')
   board.addList('Second')
 })
@@ -170,7 +180,7 @@ test('a board of version 1 keeps its cards and sessions', () => {
 })
 
 test('an agent can add a card, but only while it runs', async () => {
-  const access = tools.grant({ cardId: 1, listId: todo() })
+  const access = tools.grant({ cardId: 1, listId: todo(), isOrchestrator: false })
   const add = (input: object) => callTool(access, 'tools/call', { name: 'add_card', arguments: input })
 
   expect(await callTool(access, 'tools/list', {})).toMatchObject({ result: { tools: [{ name: 'add_card' }, { name: 'propose_decision' }, { name: 'propose_connection' }] } })
@@ -215,7 +225,7 @@ test('a proposed decision reaches the notes only when the user approves it', asy
   const card = create('Task')
   await board.start(card.id, 'quick')
   await waitForEnd(card.id)
-  const access = tools.grant({ cardId: card.id, listId: todo() })
+  const access = tools.grant({ cardId: card.id, listId: todo(), isOrchestrator: false })
   const propose = (decision: string) => callTool(access, 'tools/call', { name: 'propose_decision', arguments: { decision } })
 
   expect(await propose('Save as JSON,\n## because it is simple')).not.toHaveProperty('result.isError')
@@ -362,7 +372,7 @@ test('settings that are not valid start nothing', async () => {
   expect(runner.runningCount).toBe(0)
 
   // Agents without servers keep working.
-  const access = tools.grant({ cardId: card.id, listId: todo() })
+  const access = tools.grant({ cardId: card.id, listId: todo(), isOrchestrator: false })
   expect(await callTool(access, 'tools/list', {})).toHaveProperty('result.tools.length', 3)
 })
 
@@ -372,7 +382,7 @@ test('a proposed connection is saved only when the user approves it', async () =
   const card = create('Task')
   await board.start(card.id, 'quick')
   await waitForEnd(card.id)
-  const access = tools.grant({ cardId: card.id, listId: todo() })
+  const access = tools.grant({ cardId: card.id, listId: todo(), isOrchestrator: false })
   const propose = (input: object) => callTool(access, 'tools/call', { name: 'propose_connection', arguments: { reason: 'Scenes', ...input } })
 
   for (const input of [
@@ -630,6 +640,193 @@ test('a missing command is refused and can be tried again', async () => {
 
   expect((await waitForEnd(card.id)).state).toBe('finished')
 })
+
+test('an orchestrator gives its tasks to agents, and its session ends with the last one', async () => {
+  const { call, orchestrate, end, endTurn, getTasks } = useOrchestrator()
+  const [a, b] = [createCode('A'), createCode('B')]
+  await refused('noProjectFolder', () => board.orchestrate(board.create(second(), { title: 'X', description: '' }).id))
+
+  await orchestrate(a.id, 'Hurry')
+  expect(read('boss.prompt')).toMatch(/You are the orchestrator[^]*#\d+ \(new\):\n<task>\nTask: A\n\nHurry\n<\/task>[^]*Agents:[^]*- worker: worker[^]*New task: #\d+\.\n\nRules/)
+  expect(read('boss.arguments')).toMatch(/--limited.*no-build/)
+  await refused('cardWithOrchestrator', () => board.start(a.id, 'quick'))
+  await refused('cardWithOrchestrator', () => board.move(a.id, second(), 0))
+  await call('assign_task', { task: a.id, agent: 'worker', access: 'files', files: ['src/a'], instructions: 'Leave b alone' })
+  await expect.poll(() => exists('A.arguments')).toBe(true)
+  expect(read('A.arguments')).toContain('--limited --allowedTools Edit(/src/a) Edit(/src/a/**) --disallowedTools no-build')
+  expect(read('A.arguments')).not.toContain('Unity')
+  expect(read('A.prompt')).toMatch(/Task: A\n\nHurry\n\nFrom the orchestrator[^]*Leave b alone[^]*only change these files[^]*src\/a\./)
+  expect(getTasks()).toMatchObject([{ cardId: a.id, state: 'running' }])
+  await endTurn()
+
+  // The second card reaches the same conversation while the first agent still works.
+  await orchestrate(b.id)
+  expect(read('boss.arguments')).toContain('--resume conversation-1')
+  expect(read('boss.prompt')).toMatch(/"A": running, worker, may change: src\/a/)
+  expect(read('boss.prompt')).not.toContain('You are the orchestrator')
+  await call('assign_task', { task: b.id, agent: 'worker', access: 'files', files: ['src/b'] })
+  await expect.poll(() => exists('B.arguments')).toBe(true)
+  expect(runner.runningCount).toBe(3)
+  await endTurn()
+
+  await end('A')
+  await expect.poll(() => read('boss.prompt')).toMatch(/Task #\d+ has ended \(done\)[^]*<answer>\ndone/)
+  expect(read('boss.arguments')).toContain('no-build')
+  await endTurn()
+  await end('B')
+  await expect.poll(() => read('boss.prompt')).toMatch(new RegExp(`Task #${b.id} has ended`))
+  // Nobody works any more, so now it may build.
+  await expect.poll(() => read('boss.arguments')).not.toContain('no-build')
+  await endTurn()
+  await expect.poll(() => board.orchestrator.describe()).toEqual([])
+
+  const card = board.getCards().find((x) => x.orchestrates === todo())!
+  expect(board.getSessions(card.id)).toHaveLength(1)
+  await orchestrate(createCode('C').id)
+  expect(board.getSessions(card.id)).toHaveLength(2)
+})
+
+test('tasks that change the same files run one after the other', async () => {
+  const { call, end, endTurn, getTasks, getStates } = useOrchestrator()
+  const [a, b, c, d] = ['A', 'B', 'C', 'D'].map(createCode)
+  for (const card of [a, b, c, d]) {
+    void board.orchestrate(card.id)
+  }
+  // The first start of all reads the PATH of the shell, which takes a while.
+  await expect.poll(() => exists('boss.prompt'), { timeout: 5000 }).toBe(true)
+
+  await call('assign_task', { task: a.id, agent: 'worker', access: 'files', files: ['src/a'] })
+  expect(await call('assign_task', { task: b.id, agent: 'worker', access: 'project' })).toMatchObject({ result: { content: [{ text: expect.stringContaining(`waits for #${a.id}`) }] } })
+  // Does not overtake the one before, although nobody changes its files right now.
+  await call('assign_task', { task: c.id, agent: 'worker', access: 'files', files: ['src/c'] })
+  await call('assign_task', { task: d.id, agent: 'worker', access: 'read' })
+  expect(getStates()).toEqual(['running', 'waiting', 'waiting', 'running'])
+  expect(getTasks().map((x) => x.waitsFor)).toEqual([[], [a.id], [b.id], []])
+  await call('assign_task', { task: c.id, agent: 'worker', access: 'files', files: ['src/c'], after: [a.id] })
+  expect(await call('assign_task', { task: b.id, agent: 'worker', access: 'project', after: [c.id] })).toMatchObject({ result: { isError: true } })
+  await endTurn()
+
+  await expect.poll(() => exists('A.prompt') && exists('D.prompt')).toBe(true)
+  await end('A')
+  await expect.poll(getStates).toEqual(['done', 'running', 'waiting', 'running'])
+  // Alone with the project, so it gets what the settings open.
+  await expect.poll(() => exists('B.arguments')).toBe(true)
+  expect(read('B.arguments')).toMatch(/Unity/)
+  expect(read('B.arguments')).not.toContain('--limited')
+
+  // The user takes one back and stops another.
+  await board.stop(c.id)
+  expect(getTasks().map((x) => x.cardId)).toEqual([a.id, b.id, d.id])
+  await board.stop(b.id)
+  expect(getStates()).toEqual(['done', 'stopped', 'running'])
+  expect(await call('assign_task', { task: b.id, agent: 'worker', access: 'read' })).toMatchObject({ result: { isError: true } })
+})
+
+test('a failed task holds the ones behind it until the orchestrator decides', async () => {
+  const { call, orchestrate, end, endTurn, getStates } = useOrchestrator()
+  const [a, b] = ['A', 'B'].map(createCode)
+  await orchestrate(a.id)
+  void board.orchestrate(b.id)
+  await call('assign_task', { task: a.id, agent: 'worker', access: 'project' })
+  await call('assign_task', { task: b.id, agent: 'worker', access: 'project' })
+  await endTurn()
+
+  writeFileSync(join(root, 'fail'), '')
+  await end('A')
+  await expect.poll(getStates).toEqual(['failed', 'waiting'])
+  await expect.poll(() => exists('boss.prompt') && read('boss.prompt')).toContain('failed: broken')
+  await call('assign_task', { task: a.id, agent: 'worker', access: 'project' })
+  await expect.poll(getStates).toEqual(['running', 'waiting'])
+  await endTurn()
+
+  writeFileSync(join(root, 'fail'), '')
+  await end('A')
+  await expect.poll(() => read('boss.prompt')).toContain('failed: broken')
+  expect(await call('assign_task', { task: a.id, agent: 'worker', access: 'project' })).toMatchObject({ result: { isError: true } })
+  // Nothing goes on by itself now. The session stays open for the user.
+  await endTurn()
+  expect(getStates()).toEqual(['failed', 'waiting'])
+  const boss = board.orchestrator.describe()[0]
+  expect(boss.isBusy).toBe(false)
+
+  await board.reply(boss.cardId, 'Go on without it')
+  await expect.poll(() => read('boss.prompt')).toContain('\n\nGo on without it\n')
+  await call('assign_task', { task: b.id, agent: 'worker', access: 'files', files: ['src'] })
+  await expect.poll(getStates).toEqual(['failed', 'running'])
+  await board.stop(boss.cardId)
+  expect(board.orchestrator.describe()).toEqual([])
+  expect(runner.runningCount).toBe(0)
+})
+
+test('paths outside the project and the tools of the orchestrator are refused', async () => {
+  const { call, orchestrate } = useOrchestrator()
+  const card = createCode('A')
+  symlinkSync(root, join(root, 'projects/code/link'))
+  await orchestrate(card.id)
+  for (const file of ['../other', '.', 'src/*', 'link/data', 'a)b']) {
+    expect(await call('assign_task', { task: card.id, agent: 'worker', access: 'files', files: [file] }), file).toMatchObject({ result: { isError: true } })
+  }
+
+  const access = tools.grant({ cardId: card.id, listId: todo(), isOrchestrator: false })
+  expect(await callTool(access, 'tools/call', { name: 'assign_task', arguments: { task: card.id, agent: 'worker', access: 'read' } })).toHaveProperty('error')
+  expect(JSON.stringify(await callTool(access, 'tools/list', {}))).not.toContain('assign_task')
+  expect(runner.runningCount).toBe(1)
+})
+
+test('the settings of the orchestrator are kept per project', async () => {
+  board.setOrchestrator(todo(), 'quick')
+  board.setMaxAgents(5)
+  board.setMaxAgents(99)
+  expect(board.getSettings().orchestrator).toEqual({ maxAgents: 5, agents: { [todo()]: 'quick', [second()]: 'boss' } })
+  await refused('unknownAgent', () => board.setOrchestrator(todo(), 'nobody'))
+
+  board.addList('Third')
+  const third = board.getLists()[2].id
+  expect(events.findLast((x) => x.type === 'settings')?.settings.orchestrator?.agents[third]).toBe('boss')
+})
+
+// A project with code whose orchestrator is played by the test.
+function useOrchestrator() {
+  mkdirSync(join(root, 'projects/code/src'), { recursive: true })
+  writeNotes('Projects/Demo/MEMORY.md', `Proje klasörü: \`${root}/projects/code\``)
+  writeConnections({ mcpServers: { Unity: UNITY }, projects: { Demo: { mcpServers: ['Unity'] } } })
+  const access = tools.grant({ cardId: 0, listId: todo(), isOrchestrator: true })
+  const getTasks = () => board.orchestrator.describe()[0]?.tasks ?? []
+  const getTurns = () => (exists('boss.turns') ? read('boss.turns').length : 0)
+  return {
+    getTasks,
+    getStates: () => getTasks().map((x) => x.state),
+    call: (name: string, input: object) => callTool(access, 'tools/call', { name, arguments: input }),
+    // Returns when the orchestrator has read about the card.
+    orchestrate: async (cardId: number, note?: string) => {
+      const turns = getTurns()
+      await board.orchestrate(cardId, note)
+      await expect.poll(getTurns, { timeout: 5000 }).toBeGreaterThan(turns)
+    },
+    end: async (name: string) => {
+      writeFileSync(join(root, `${name}.end`), '')
+      await expect.poll(() => exists(`${name}.end`)).toBe(false)
+    },
+    endTurn: async () => {
+      const count = () => events.filter((x) => x.type === 'session' && x.session.agentId === 'boss' && x.session.state === 'finished').length
+      const before = count()
+      writeFileSync(join(root, 'boss.end'), '')
+      await expect.poll(count).toBeGreaterThan(before)
+    }
+  }
+}
+
+function createCode(title: string): CardView {
+  return board.create(todo(), { title, description: '', kind: 'code', folder: null })
+}
+
+function second(): number {
+  return board.getLists()[1].id
+}
+
+function exists(name: string): boolean {
+  return existsSync(join(root, name))
+}
 
 function writeScript(name: string, body: string): string {
   const path = join(root, name)

@@ -9,12 +9,20 @@ export interface AgentAccess {
   // Tools of those servers that are not open, as far as they are known.
   closedTools: Record<string, string[]>
   permissions: Permissions
+  // Files and folders the agent may change, relative to its folder. Null stands for the whole project.
+  writable: string[] | null
+  // Only matters when the agent may not change the whole project.
+  canBuild: boolean
+  // Tools of this app that only an orchestrator gets.
+  orchestratorTools: string[]
 }
 
 export interface AgentRequest extends AgentAccess {
   model: string
   kind: CardKind
   prompt: string
+  // Folder the agent works in.
+  folder: string
   // Conversation to continue, or null to start a new one.
   externalId: string | null
   tools: ToolAccess

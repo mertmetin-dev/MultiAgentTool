@@ -50,8 +50,16 @@ export interface ServerSettings {
   isComplete: boolean
 }
 
+export interface OrchestratorSettings {
+  // How many agents orchestrators may have running at the same time, all projects together.
+  maxAgents: number
+  // Agent that runs the orchestrator, by the id of the list.
+  agents: Record<number, string>
+}
+
 export interface Settings {
   permissions: Permissions
+  orchestrator: OrchestratorSettings
   // Null when the file with the servers can not be read.
   servers: ServerSettings[] | null
 }
@@ -80,6 +88,8 @@ export interface CardView extends CardInput {
   // Null when the session was started without a card on the board.
   listId: number | null
   position: number
+  // The list whose orchestrator this is. Null for every other card.
+  orchestrates: number | null
   // The latest session of the card.
   session: SessionView | null
   // Decisions that wait for an answer of the user.
@@ -126,6 +136,31 @@ export interface QuotaWindow {
   name: string
   // Between 0 and 1.
   utilization: number
+  // When the window starts again, as the tool writes it.
+  resets?: string
+}
+
+// A new task has no agent yet. A waiting one has, and starts by itself as soon as it can.
+export type TaskState = 'new' | 'waiting' | 'running' | 'done' | 'failed' | 'stopped'
+
+// A card the user gave to the orchestrator of its project.
+export interface TaskView {
+  cardId: number
+  state: TaskState
+  // The agent the orchestrator chose. Null while the task is new.
+  agentId: string | null
+  // Cards that have to be done before this one starts.
+  waitsFor: number[]
+}
+
+// The orchestrator of a project while it has tasks.
+export interface Orchestration {
+  listId: number
+  // The card that holds the session of the orchestrator.
+  cardId: number
+  // False while it waits for its agents or for the user.
+  isBusy: boolean
+  tasks: TaskView[]
 }
 
 // What is known about the project a list is named after.
@@ -157,6 +192,7 @@ export interface BoardSnapshot {
   // Projects with notes, as names for new lists.
   listNames: string[]
   cards: CardView[]
+  orchestrations: Orchestration[]
   settings: Settings
 }
 
@@ -169,6 +205,8 @@ export type BoardEvent =
   // All decisions of the card that still wait for an answer.
   | { type: 'decisions'; cardId: number; decisions: Decision[] }
   | { type: 'settings'; settings: Partial<Settings> }
+  // All orchestrators that have tasks.
+  | { type: 'orchestrations'; orchestrations: Orchestration[] }
   | { type: 'session'; session: SessionView }
   | { type: 'step'; step: StepView }
   // The provider is the name to show.
@@ -186,6 +224,8 @@ export type BoardErrorCode =
   | 'invalidConnections'
   | 'cardRunning'
   | 'cardNotRunning'
+  | 'cardWithOrchestrator'
+  | 'noProjectFolder'
   | 'tooManyRunning'
   | 'folderBusy'
   | 'noConversation'
@@ -209,6 +249,8 @@ export interface BoardApi {
   move(cardId: number, listId: number, index: number): Promise<Result<void>>
   // The agent gets the note after the text of the card. It can be empty.
   start(cardId: number, agentId: string, note: string): Promise<Result<void>>
+  // Gives the card to the orchestrator of its project, which chooses an agent for it and starts it.
+  orchestrate(cardId: number, note: string): Promise<Result<void>>
   // Returns the id of the card that holds the session.
   startNew(input: SessionInput): Promise<Result<number>>
   reply(cardId: number, text: string): Promise<Result<void>>
@@ -219,5 +261,7 @@ export interface BoardApi {
   // Running agents keep the permissions they were started with.
   setPermission(name: keyof Permissions, isOpen: boolean): Promise<Result<void>>
   setTool(server: string, tool: string, isOpen: boolean): Promise<Result<void>>
+  setOrchestrator(listId: number, agentId: string): Promise<Result<void>>
+  setMaxAgents(count: number): Promise<Result<void>>
   onEvent(listener: (event: BoardEvent) => void): () => void
 }

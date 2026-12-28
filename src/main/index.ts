@@ -12,6 +12,7 @@ import { BoardTools } from './board/boardTools'
 import { getSearchPath } from './board/commandLocator'
 import { Connections } from './board/connections'
 import { Database } from './board/database'
+import { OrchestratorStore } from './board/orchestratorStore'
 import { PermissionStore } from './board/permissions'
 import { ProjectContexts } from './board/projectContexts'
 
@@ -46,12 +47,17 @@ async function start(): Promise<void> {
       create: (listId, input) => board.create(listId, input),
       proposeDecision: (cardId, listId, text) => board.proposeDecision(cardId, listId, text),
       getServers: () => connections.getServers(),
-      proposeConnection: (...proposal) => board.proposeConnection(...proposal)
+      proposeConnection: (...proposal) => board.proposeConnection(...proposal),
+      orchestrator: {
+        describeTools: () => board.orchestrator.describeTools(),
+        callTool: (...call) => board.orchestrator.callTool(...call)
+      }
     })
     const runner = new AgentRunner(
       db, options, { claude: claudeProvider, antigravity: antigravityProvider }, folders, tools, connections, publish)
     const contexts = new ProjectContexts(options)
-    const board = new BoardService(db, runner, options, contexts, connections, new PermissionStore(folders.permissions), publish)
+    const board = new BoardService(
+      db, runner, options, contexts, connections, new PermissionStore(folders.permissions), new OrchestratorStore(folders.orchestrator, options), publish)
 
     await tools.open()
     registerApi(board, options, contexts)
@@ -120,6 +126,7 @@ function registerApi(board: BoardService, options: AgentOptions, contexts: Proje
     projects: board.getProjects(),
     listNames: contexts.getProjects(),
     cards: board.getCards(),
+    orchestrations: board.orchestrator.describe(),
     settings: board.getSettings()
   }))
   handle('getSessions', (cardId: number) => board.getSessions(cardId))
@@ -132,12 +139,15 @@ function registerApi(board: BoardService, options: AgentOptions, contexts: Proje
   handle('remove', (cardId: number) => board.remove(cardId))
   handle('move', (cardId: number, listId: number, index: number) => board.move(cardId, listId, index))
   handle('start', (cardId: number, agentId: string, note: string) => board.start(cardId, agentId, note))
+  handle('orchestrate', (cardId: number, note: string) => board.orchestrate(cardId, note))
   handle('startNew', (input: SessionInput) => board.startNew(input))
   handle('reply', (cardId: number, text: string) => board.reply(cardId, text))
   handle('stop', (cardId: number) => board.stop(cardId))
   handle('decide', (decisionId: number, isApproved: boolean) => board.decide(decisionId, isApproved))
   handle('setPermission', (name: keyof Permissions, isOpen: boolean) => board.setPermission(name, isOpen))
   handle('setTool', (server: string, tool: string, isOpen: boolean) => board.setTool(server, tool, isOpen))
+  handle('setOrchestrator', (listId: number, agentId: string) => board.setOrchestrator(listId, agentId))
+  handle('setMaxAgents', (count: number) => board.setMaxAgents(count))
   handle('pickFolder', async () => {
     const result = await dialog.showOpenDialog(window!, { properties: ['openDirectory', 'createDirectory'] })
     return result.filePaths[0] ?? null

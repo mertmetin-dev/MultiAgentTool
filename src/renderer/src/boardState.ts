@@ -1,5 +1,5 @@
 import type {
-  AgentInfo, BoardEvent, BoardList, BoardSnapshot, CardInput, CardView, SessionHistory, SessionView, Settings, StepView
+  AgentInfo, BoardEvent, BoardList, BoardSnapshot, CardInput, CardView, Orchestration, SessionHistory, SessionView, Settings, StepView
 } from '../../shared/types'
 import { describeStep, quotaLabel } from './texts'
 
@@ -29,6 +29,7 @@ export interface BoardState {
   order: Record<number, number[]>
   currentSteps: Record<number, string>
   quotas: Quota[]
+  orchestrations: Orchestration[]
   // Null until the board is loaded.
   settings: Settings | null
   selection: Selection | null
@@ -43,7 +44,7 @@ export type BoardAction =
   | { type: 'projectAdded'; folder: string }
 
 export const emptyBoard: BoardState = {
-  isLoaded: false, lists: [], agents: [], projects: [], listNames: [], cards: {}, order: {}, currentSteps: {}, quotas: [], settings: null, selection: null
+  isLoaded: false, lists: [], agents: [], projects: [], listNames: [], cards: {}, order: {}, currentSteps: {}, quotas: [], orchestrations: [], settings: null, selection: null
 }
 
 export function boardReducer(state: BoardState, action: BoardAction): BoardState {
@@ -99,6 +100,9 @@ function applyEvent(state: BoardState, event: BoardEvent): BoardState {
 
     case 'settings':
       return { ...state, settings: state.settings && { ...state.settings, ...event.settings } }
+
+    case 'orchestrations':
+      return { ...state, orchestrations: event.orchestrations }
 
     case 'card': {
       const next = placeCard(state, event.card)

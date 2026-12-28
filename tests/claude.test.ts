@@ -1,5 +1,7 @@
 import { beforeEach, expect, test } from 'vitest'
-import { ClaudeStreamParser } from '../src/main/agents/claude'
+import options from '../src/main/agents/agents.json'
+import { ClaudeStreamParser, claudeProvider } from '../src/main/agents/claude'
+import type { AgentRequest } from '../src/main/agents/provider'
 
 const AGENT_CALL =
   '{"type":"assistant","uuid":"u1","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Agent","input":{"description":"Find it","prompt":"Look for blue"}}]}}'
@@ -74,4 +76,28 @@ test('a rate limit event gives the quota', () => {
   expect(parser.parse(
     '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.11,"resetsAt":1798493400}}}}'))
     .toEqual([{ type: 'quota', windows: [{ name: 'five_hour', utilization: 0.11 }] }])
+})
+
+test('an agent that may change some files gets only those', () => {
+  const request: AgentRequest = {
+    model: 'test', kind: 'code', prompt: 'Task', folder: '/project', externalId: null, tools: { url: 'http://127.0.0.1:1/mcp', token: 'secret' },
+    setupFolder: '/setup', servers: {}, closedTools: {}, permissions: { deleteFiles: false, commit: false, push: false },
+    writable: ['src/a b'], canBuild: false, orchestratorTools: ['get_tasks']
+  }
+  const read = (change: Partial<AgentRequest>) => claudeProvider.getArguments({ ...request, ...change }, options.providers.claude)
+
+  // The last mode counts.
+  expect(read({}).slice(read({}).lastIndexOf('--permission-mode'))).toEqual(expect.arrayContaining(['dontAsk', 'Edit(/src/a b)', 'Edit(/src/a b/**)', 'Bash(npm *)']))
+  expect(read({})).toContain('mcp__multiagenttool__get_tasks')
+  expect(read({ canBuild: true })).not.toContain('Bash(npm *)')
+  expect(read({ writable: null })).not.toContain('dontAsk')
+})
+
+test('the quota is read from the text of the usage command', () => {
+  const result = 'You are using your subscription\n\nCurrent session: 51% used · 1h 48m of 5h · resets Dec 29 at 3:30am (Europe/Berlin)\n' +
+    'Current week (all models): 21% used\nCurrent week (Opus): 90% used\n\n  65%  Start fresh'
+  expect(claudeProvider.quota!.parse(JSON.stringify({ result }))).toEqual([
+    { name: 'five_hour', utilization: 0.51, resets: 'Dec 29 at 3:30am (Europe/Berlin)' }, { name: 'seven_day', utilization: 0.21 }
+  ])
+  expect(claudeProvider.quota!.parse('{"result":"Something else"}')).toEqual([])
 })

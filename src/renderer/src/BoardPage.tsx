@@ -4,12 +4,16 @@ import { AddBox } from './AddBox'
 import type { BoardState } from './boardState'
 import { List } from './List'
 import { StartPanel } from './StartPanel'
+import { findTask } from './texts'
 import type { BoardActions } from './useBoard'
 
 export interface Dragged {
   type: 'card' | 'list'
   id: number
 }
+
+// Stands for the orchestrator of the project in the place of an agent.
+const ORCHESTRATOR = 'orchestrator'
 
 // A card that was dropped on an agent, but is not sent yet.
 export interface PendingStart {
@@ -29,11 +33,25 @@ interface BoardPageProps {
 
 export function BoardPage({ state, pending, notes, onPendingChange, onNoteChange, actions }: BoardPageProps) {
   const [dragged, setDragged] = useState<Dragged | null>(null)
-  const isIdleCard = dragged?.type === 'card' && state.cards[dragged.id]?.session?.state !== 'running'
+  const isIdleCard = dragged?.type === 'card' && isIdle(dragged.id)
   const pendingCard = pending && state.cards[pending.cardId]
-  const pendingAgent = pending && state.agents.find((x) => x.id === pending.agentId)
+  const pendingAgent = pending && getTargets(pending.cardId).find((x) => x.id === pending.agentId)
 
   const unusedNames = state.listNames.filter((x) => !state.lists.some((list) => list.name.toLowerCase() === x.toLowerCase()))
+
+  function isIdle(cardId: number): boolean {
+    const task = findTask(state.orchestrations, cardId)?.state
+    return state.cards[cardId]?.session?.state !== 'running' && task !== 'new' && task !== 'waiting'
+  }
+
+  // The orchestrator comes first. It needs a project with code.
+  function getTargets(cardId: number): AgentInfo[] {
+    const list = state.lists.find((x) => x.id === state.cards[cardId]?.listId)
+    const model = state.agents.find((x) => x.id === (list && state.settings?.orchestrator.agents[list.id]))
+    return list?.context.projectFolder && model
+      ? [{ id: ORCHESTRATOR, name: 'Orchestrator', provider: model.name, color: model.color }, ...state.agents]
+      : state.agents
+  }
 
   function onListDragOver(event: DragEvent) {
     if (dragged?.type === 'list') {
@@ -51,7 +69,8 @@ export function BoardPage({ state, pending, notes, onPendingChange, onNoteChange
 
   // The panel stays open with its text when the start is refused.
   async function send({ cardId, agentId }: PendingStart) {
-    if (await actions.start(cardId, agentId, notes[cardId] ?? '')) {
+    const note = notes[cardId] ?? ''
+    if (await (agentId === ORCHESTRATOR ? actions.orchestrate(cardId, note) : actions.start(cardId, agentId, note))) {
       onNoteChange(cardId, '')
       onPendingChange(null)
     }
@@ -66,6 +85,8 @@ export function BoardPage({ state, pending, notes, onPendingChange, onNoteChange
             list={list}
             cards={(state.order[list.id] ?? []).map((id) => state.cards[id])}
             currentSteps={state.currentSteps}
+            orchestrations={state.orchestrations}
+            allCards={state.cards}
             selectedId={state.selection?.cardId ?? null}
             dragged={dragged}
             onDrag={setDragged}
@@ -79,9 +100,9 @@ export function BoardPage({ state, pending, notes, onPendingChange, onNoteChange
 
       {isIdleCard && (
         <footer className="agentBar">
-          <p className="muted">Kartı bir modele bırak, göndermeden önce ek bilgi yazabilirsin</p>
+          <p className="muted">Kartı orchestrator'e ya da bir modele bırak, göndermeden önce ek bilgi yazabilirsin</p>
           <div>
-            {state.agents.map((agent) => (
+            {getTargets(dragged.id).map((agent) => (
               <AgentTarget
                 key={agent.id}
                 agent={agent}

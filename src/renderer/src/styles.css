@@ -520,6 +520,17 @@ input.listName {
   gap: 16px;
 }
 
+/* An orchestrator with its tasks below. */
+.orchestration {
+  margin-bottom: 24px;
+}
+
+.tasks {
+  margin: 0 0 0 24px;
+  padding: 16px 0 0 20px;
+  border-left: 1.5px solid var(--line);
+}
+
 .sectionTitle {
   padding: 28px 4px 12px;
   color: var(--muted);
@@ -769,6 +780,12 @@ fieldset:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.switchRow select {
+  flex: none;
+  width: 160px;
+  background: var(--surface);
 }
 
 .switchRow strong {

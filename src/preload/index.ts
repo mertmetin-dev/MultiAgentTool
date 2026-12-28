@@ -14,6 +14,7 @@ const api: BoardApi = {
   remove: (cardId) => ipcRenderer.invoke('remove', cardId),
   move: (cardId, listId, index) => ipcRenderer.invoke('move', cardId, listId, index),
   start: (cardId, agentId, note) => ipcRenderer.invoke('start', cardId, agentId, note),
+  orchestrate: (cardId, note) => ipcRenderer.invoke('orchestrate', cardId, note),
   startNew: (input) => ipcRenderer.invoke('startNew', input),
   reply: (cardId, text) => ipcRenderer.invoke('reply', cardId, text),
   stop: (cardId) => ipcRenderer.invoke('stop', cardId),
@@ -21,6 +22,8 @@ const api: BoardApi = {
   pickFolder: () => ipcRenderer.invoke('pickFolder'),
   setPermission: (name, isOpen) => ipcRenderer.invoke('setPermission', name, isOpen),
   setTool: (server, tool, isOpen) => ipcRenderer.invoke('setTool', server, tool, isOpen),
+  setOrchestrator: (listId, agentId) => ipcRenderer.invoke('setOrchestrator', listId, agentId),
+  setMaxAgents: (count) => ipcRenderer.invoke('setMaxAgents', count),
   onEvent: (listener) => {
     const forward = (_: unknown, event: BoardEvent) => listener(event)
     ipcRenderer.on('event', forward)

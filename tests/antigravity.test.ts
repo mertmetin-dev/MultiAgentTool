@@ -9,7 +9,7 @@ import type { AgentRequest, StepUpdate } from '../src/main/agents/provider'
 const REQUEST: AgentRequest = {
   model: 'test', kind: 'code', prompt: 'Task', externalId: null, tools: { url: 'http://127.0.0.1:1/mcp', token: 'secret' }, setupFolder: '/setup',
   servers: { Unity: { command: 'uvx', args: ['${TRIAL_KEY}'], env: { KEY: '${TRIAL_KEY}', NONE: '${NO_SUCH_KEY}' }, allowedTools: ['save'] } },
-  closedTools: { Unity: ['play'] }, permissions: { deleteFiles: false, commit: true, push: false }
+  folder: '/project', writable: null, canBuild: false, orchestratorTools: [], closedTools: { Unity: ['play'] }, permissions: { deleteFiles: false, commit: true, push: false }
 }
 
 let parser: AntigravityStreamParser
@@ -45,6 +45,26 @@ test('code cards get the open and closed tools and permissions', () => {
   expect(general.prompt).toBe('Task')
   expect(general.deny).toContain('command(*)')
   expect(general.allow).not.toContain('command(git commit)')
+})
+
+test('an agent that may change some files is kept away from the others', () => {
+  const folder = mkdtempSync(join(tmpdir(), 'multiagenttool-'))
+  mkdirSync(join(folder, 'src/a'), { recursive: true })
+  mkdirSync(join(folder, 'src/b'))
+  writeFileSync(join(folder, 'src/a/one.ts'), '')
+  writeFileSync(join(folder, 'notes.md'), '')
+  const readDenied = (change: Partial<AgentRequest>): string[] => {
+    const list = antigravityProvider.getArguments({ ...REQUEST, folder, ...change }, options.providers.antigravity)
+    return JSON.parse(list[list.indexOf('--settings') + 1]).permissions.deny
+  }
+  const files = (list: string[]) => list.filter((x) => x.startsWith('write_file')).sort()
+
+  expect(files(readDenied({}))).toEqual([])
+  expect(files(readDenied({ writable: ['src/a'] }))).toEqual([`write_file(${folder}/notes.md)`, `write_file(${folder}/src/b)`])
+  expect(files(readDenied({ writable: ['src/a/one.ts', 'src/new/two.ts'] }))).toEqual([`write_file(${folder}/notes.md)`, `write_file(${folder}/src/b)`])
+  expect(readDenied({ writable: [] })).toEqual(expect.arrayContaining(['write_file(*)', 'command(npm test)']))
+  expect(readDenied({ writable: [], canBuild: true })).not.toContain('command(npm test)')
+  rmSync(folder, { recursive: true })
 })
 
 test('environment variables are filled in for servers', () => {
@@ -114,7 +134,7 @@ test('the quota is what is used of the limits for Gemini models', () => {
       ] },
       { name: 'Claude and GPT models', buckets: [{ id: '3p-weekly', window: 'weekly', remaining_fraction: 0.5 }] }
     ] } }
-  })}`)).toEqual([{ name: 'seven_day', utilization: 0.25 }, { name: 'five_hour', utilization: 0 }])
+  })}`)).toEqual([{ name: 'seven_day', utilization: 0.25, resets: '2026-12-31T15:04:28Z' }, { name: 'five_hour', utilization: 0 }])
   expect(parse('{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h"}]}]}}}')).toEqual([])
 })
 

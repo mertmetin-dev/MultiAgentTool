@@ -24,7 +24,7 @@ export function App() {
   const [startNotes, setStartNotes] = useState<Record<number, string>>({})
   const [isStarting, setIsStarting] = useState(false)
   const selected = state.selection && state.cards[state.selection.cardId]
-  const active = Object.values(state.cards).filter(isActive)
+  const active = Object.values(state.cards).filter((x) => isActive(x, state.orchestrations))
 
   async function startSession() {
     setIsStarting(true)
@@ -99,7 +99,7 @@ export function App() {
               actions={actions}
             />
           )}
-          {page === 'settings' && <SettingsPage settings={state.settings} actions={actions} />}
+          {page === 'settings' && <SettingsPage settings={state.settings} lists={state.lists} agents={state.agents} actions={actions} />}
           {page === 'agents' && <AgentsPage active={active} state={state} actions={actions} />}
 
           {state.selection && selected && (
@@ -107,8 +107,9 @@ export function App() {
               key={selected.id}
               card={selected}
               selection={state.selection}
+              orchestrations={state.orchestrations}
               projects={state.projects}
-              projectFolder={state.lists.find((x) => x.id === selected.listId)?.context.projectFolder ?? null}
+              projectFolder={state.lists.find((x) => x.id === (selected.listId ?? selected.orchestrates))?.context.projectFolder ?? null}
               reply={replies[selected.id] ?? ''}
               onReplyChange={(text) => setReplies((x) => ({ ...x, [selected.id]: text }))}
               actions={actions}

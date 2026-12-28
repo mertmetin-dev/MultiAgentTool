@@ -1,7 +1,7 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import type { CardInput, CardView, ConnectionProposal, Decision, SessionHistory, SessionState, SessionView, StepView } from '../../shared/types'
 
-const SCHEMA_VERSION = 6
+const SCHEMA_VERSION = 7
 
 const CARD_COLUMNS = `(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -31,6 +31,9 @@ const DECISIONS = `
 
 // Settings of an MCP server as JSON. Null when the decision is for the notes.
 const UPGRADE_FROM_5 = 'ALTER TABLE decisions ADD COLUMN connection TEXT;'
+
+// The list whose orchestrator the card is. Null for every other card.
+const UPGRADE_FROM_6 = 'ALTER TABLE cards ADD COLUMN orchestrates INTEGER REFERENCES lists (id);'
 
 const SCHEMA = `
   CREATE TABLE lists (
@@ -74,6 +77,7 @@ const SCHEMA = `
   ) STRICT;
   ${DECISIONS}
   ${UPGRADE_FROM_5}
+  ${UPGRADE_FROM_6}
 `
 
 // Version 1 required a list for every card. SQLite can only change that by copying the table.
@@ -98,7 +102,7 @@ const UPGRADE_FROM_3 = `
 `
 
 // The step at index 0 upgrades version 1, and so on.
-const UPGRADES = [UPGRADE_FROM_1, UPGRADE_FROM_2, UPGRADE_FROM_3, DECISIONS, UPGRADE_FROM_5]
+const UPGRADES = [UPGRADE_FROM_1, UPGRADE_FROM_2, UPGRADE_FROM_3, DECISIONS, UPGRADE_FROM_5, UPGRADE_FROM_6]
 
 export interface SessionRow extends Omit<SessionView, 'canContinue'> {
   externalId: string | null
@@ -166,6 +170,8 @@ export class Database {
   }
 
   removeList(id: number): void {
+    // The sessions of the orchestrator stay.
+    this.run('UPDATE cards SET orchestrates = NULL WHERE orchestrates = ?', id)
     this.run('DELETE FROM lists WHERE id = ?', id)
   }
 
@@ -179,23 +185,27 @@ export class Database {
 
   getCards(): CardView[] {
     return this.all<CardRow>(
-      'SELECT id, title, description, kind, folder, listId, position FROM cards ORDER BY position'
+      'SELECT id, title, description, kind, folder, listId, position, orchestrates FROM cards ORDER BY position'
     ).map((x) => this.toCardView(x))
   }
 
   findCard(id: number): CardView | undefined {
     const card = this.all<CardRow>(
-      'SELECT id, title, description, kind, folder, listId, position FROM cards WHERE id = ?', id
+      'SELECT id, title, description, kind, folder, listId, position, orchestrates FROM cards WHERE id = ?', id
     )[0]
     return card && this.toCardView(card)
   }
 
-  addCard(listId: number | null, input: CardInput): number {
+  addCard(listId: number | null, input: CardInput, orchestrates: number | null = null): number {
     return this.run(
-      `INSERT INTO cards (title, description, kind, folder, listId, position, createdAt)
-       VALUES (?, ?, ?, ?, ?, (SELECT coalesce(max(position), -1) + 1 FROM cards WHERE listId = ?), ?)`,
-      input.title, input.description, input.kind, input.folder, listId, listId, now()
+      `INSERT INTO cards (title, description, kind, folder, listId, orchestrates, position, createdAt)
+       VALUES (?, ?, ?, ?, ?, ?, (SELECT coalesce(max(position), -1) + 1 FROM cards WHERE listId = ?), ?)`,
+      input.title, input.description, input.kind, input.folder, listId, orchestrates, listId, now()
     )
+  }
+
+  findOrchestrator(listId: number): number | undefined {
+    return this.all<{ id: number }>('SELECT id FROM cards WHERE orchestrates = ?', listId)[0]?.id
   }
 
   updateCard(id: number, input: CardInput): void {

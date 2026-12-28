@@ -1,5 +1,6 @@
 {
   "maxParallel": 2,
+  "orchestrator": { "agent": "claude-sonnet", "maxAgents": 3 },
   "mainFolder": "~/Agents",
   "projectsFolder": "Projects",
   "codeFolders": [
@@ -16,31 +17,36 @@
       "id": "claude-opus",
       "name": "Opus 5.6",
       "provider": "claude",
-      "model": "claude-opus-5-6"
+      "model": "claude-opus-5-6",
+      "description": "The most capable Claude model here, for hard or large work. Uses the most of the quota."
     },
     {
       "id": "claude-sonnet",
       "name": "Sonnet 5.6",
       "provider": "claude",
-      "model": "claude-sonnet-5-6"
+      "model": "claude-sonnet-5-6",
+      "description": "Good at everyday programming. Uses less of the quota than Opus."
     },
     {
       "id": "claude-haiku",
       "name": "Haiku 5.5",
       "provider": "claude",
-      "model": "claude-haiku-5-5"
+      "model": "claude-haiku-5-5",
+      "description": "Fast and light, for small and clear work and for searching. Uses the least of the quota."
     },
     {
       "id": "gemini-carbon",
       "name": "Gemini Carbon",
       "provider": "antigravity",
-      "model": "gemini-4-carbon-high"
+      "model": "gemini-4-carbon-high",
+      "description": "The most capable Gemini model here, for hard or large work."
     },
     {
       "id": "gemini-helium",
       "name": "Gemini Helium",
       "provider": "antigravity",
-      "model": "gemini-helium-medium"
+      "model": "gemini-helium-medium",
+      "description": "Fast and light Gemini model, for small and clear work and for searching."
     }
   ],
   "providers": {
@@ -69,6 +75,10 @@
         "--disallowedTools",
         "Bash(git -C *)"
       ],
+      "limits": {
+        "args": ["--permission-mode", "dontAsk"],
+        "builds": ["Bash(dotnet *)", "Bash(npm *)", "Bash(node *)"]
+      },
       "codeNote": "Rules of this session: nobody can answer permission prompts, so everything that is not open is refused. Work only inside the current folder. With Bash you may read files, run git status, git diff, git log and git show without -C, and run dotnet build, dotnet test, npm test, npm run build and node --test. Run commands one by one, without variables or command substitution.",
       "codePermissions": {
         "deleteFiles": {
@@ -126,6 +136,10 @@
           "download_url(*)",
           "execute_url(*)"
         ]
+      },
+      "limits": {
+        "args": [],
+        "builds": ["command(dotnet build)", "command(dotnet test)", "command(npm test)", "command(npm run build)", "command(node --test)"]
       },
       "codeNote": "Rules of this session: work only inside the current folder. You may run only the commands named here: ls, cat, head, tail, wc, grep, git status, git diff, git log, git show, dotnet build, dotnet test, npm test, npm run build, node --test. Any other command ends the session, so use your file tools instead. Git does not start in the sandbox, so run git commands with BypassSandbox set to true.",
       "codePermissions": {

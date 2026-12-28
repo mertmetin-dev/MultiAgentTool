@@ -1,4 +1,4 @@
-import type { BoardEvent, BoardList, CardInput, CardView, McpServer, Permissions, SessionHistory, SessionInput, Settings } from '../../shared/types'
+import type { BoardEvent, BoardList, CardInput, CardView, McpServer, OrchestratorSettings, Permissions, SessionHistory, SessionInput, Settings } from '../../shared/types'
 import type { AgentDefinition, AgentOptions } from '../agents/options'
 import type { AgentAccess } from '../agents/provider'
 import type { AgentRunner } from './agentRunner'
@@ -6,13 +6,17 @@ import { getProjects, resolveProject } from './appFolders'
 import { BoardError } from './boardError'
 import type { ConnectionAnswer } from './boardTools'
 import { type Connections, isSame } from './connections'
-import type { Database, DecisionRow } from './database'
+import type { Database, DecisionRow, SessionRow } from './database'
 import type { PermissionStore } from './permissions'
-import type { Preface, ProjectContexts } from './projectContexts'
+import { type LaunchOptions, Orchestrator } from './orchestrator'
+import type { OrchestratorStore } from './orchestratorStore'
+import type { ProjectContexts } from './projectContexts'
 
 const MAX_TITLE_LENGTH = 80
 
 export class BoardService {
+  readonly orchestrator: Orchestrator
+
   constructor(
     private readonly db: Database,
     private readonly runner: AgentRunner,
@@ -20,9 +24,16 @@ export class BoardService {
     private readonly contexts: ProjectContexts,
     private readonly connections: Connections,
     private readonly permissions: PermissionStore,
+    private readonly orchestrators: OrchestratorStore,
     private readonly publish: (event: BoardEvent) => void
   ) {
     db.closeInterrupted()
+    this.orchestrator = new Orchestrator(db, runner, options, {
+      launch: (...values) => this.launch(...values),
+      describeTask: buildPrompt,
+      getFolder: (card) => (card.kind === 'code' ? resolveProject(this.withFolder(card).folder) : null),
+      getSettings: () => this.getOrchestratorSettings()
+    }, publish)
   }
 
   getLists(): BoardList[] {
@@ -39,6 +50,8 @@ export class BoardService {
   addList(name: string): void {
     this.db.addList(checkListName(name))
     this.publishLists()
+    // They name an orchestrator for every list.
+    this.publishSettings()
   }
 
   renameList(id: number, name: string): void {
@@ -54,11 +67,16 @@ export class BoardService {
 
   // Only empty lists can go, so no card disappears by accident.
   removeList(id: number): void {
-    if (this.db.getCards().some((x) => x.listId === id)) {
+    if (this.db.getCards().some((x) => x.listId === id) || this.orchestrator.describe().some((x) => x.listId === id)) {
       throw new BoardError('listNotEmpty')
     }
 
+    const orchestrator = this.db.findOrchestrator(id)
     this.db.removeList(id)
+    if (orchestrator !== undefined) {
+      this.publishCard(orchestrator)
+    }
+
     this.publishLists()
   }
 
@@ -82,20 +100,27 @@ export class BoardService {
     const card = this.db.findCard(id)
     if (card) {
       this.ensureIdle(id)
-      this.db.updateCard(id, checkInput(input, this.getProjectFolder(card.listId)))
+      this.db.updateCard(id, checkInput(input, this.getProjectFolder(getListId(card))))
       this.publishCard(id)
     }
   }
 
   remove(id: number): void {
     this.ensureIdle(id)
+    this.orchestrator.release(id)
     this.db.removeCard(id)
     this.publish({ type: 'cardDeleted', cardId: id })
   }
 
   move(id: number, listId: number, index: number): void {
     this.ensureListExists(listId)
-    if (this.db.findCard(id)) {
+    const card = this.db.findCard(id)
+    if (card) {
+      // It would be worked on in another project than the one it was planned for.
+      if (card.listId !== listId && this.orchestrator.holds(id)) {
+        throw new BoardError('cardWithOrchestrator')
+      }
+
       this.db.placeCard(id, listId, index)
       this.publishCard(id)
     }
@@ -110,11 +135,24 @@ export class BoardService {
 
     const agent = this.findAgent(agentId)
     this.ensureIdle(id)
+    await this.launch(card, agent, buildPrompt(card, note), null)
+    // The card has a session of its own now.
+    this.orchestrator.release(id)
+  }
 
-    // Read again for every start, so the agent gets the notes as they are now.
-    const list = this.db.getLists().find((x) => x.id === card.listId)
-    const notes = this.contexts.read(list?.name ?? null, agent.provider)
-    await this.runner.start(this.withFolder(card), agent, buildPrompt(card, note), null, notes, this.getAccess(card))
+  // Gives the card to the orchestrator of its project. Only called when the user does that.
+  async orchestrate(id: number, note = ''): Promise<void> {
+    const card = this.db.findCard(id)
+    if (!card) {
+      return
+    }
+
+    this.ensureIdle(id)
+    if (card.listId === null || resolveProject(this.getProjectFolder(card.listId)) === null) {
+      throw new BoardError('noProjectFolder')
+    }
+
+    await this.orchestrator.add(card.listId, id, note.trim())
   }
 
   // Starts a session without a card on the board. Only called when the user asks for it.
@@ -124,7 +162,7 @@ export class BoardService {
     const card = this.publishCard(this.db.addCard(null, checkInput({ title, description: '', kind, folder })))
 
     try {
-      await this.runner.start(card, agent, prompt.trim(), null, this.contexts.read(null, agent.provider), this.getAccess(card))
+      await this.launch(card, agent, prompt.trim(), null)
       return card.id
     } catch (error) {
       this.remove(card.id)
@@ -139,10 +177,15 @@ export class BoardService {
       return
     }
 
-    this.ensureIdle(id)
     if (!text.trim()) {
       throw new BoardError('invalidCard')
     }
+
+    if (card.orchestrates !== null) {
+      return this.orchestrator.reply(card.orchestrates, text.trim())
+    }
+
+    this.ensureIdle(id)
 
     const session = this.db.getLatestSession(id)
     const agent = this.options.list.find((x) => x.id === session?.agentId)
@@ -150,9 +193,9 @@ export class BoardService {
       throw new BoardError('noConversation')
     }
 
-    const answers = this.db.getUnreportedDecisions(session.id)
-    await this.runner.start(this.withFolder(card), agent, text.trim(), session, describeAnswers(answers), this.getAccess(card))
-    this.db.markReported(answers)
+    if (!(await this.orchestrator.replyToTask(id, text.trim(), session, agent))) {
+      await this.launch(card, agent, text.trim(), session)
+    }
   }
 
   // Keeps the proposal of an agent until the user answers. Returns false when there are no notes to add it to.
@@ -212,7 +255,7 @@ export class BoardService {
   }
 
   getSettings(): Settings {
-    return { permissions: this.permissions.read(), servers: this.connections.describe() }
+    return { permissions: this.permissions.read(), servers: this.connections.describe(), orchestrator: this.getOrchestratorSettings() }
   }
 
   // Only called when the user changes the settings.
@@ -226,25 +269,65 @@ export class BoardService {
     this.publishSettings()
   }
 
-  stop(id: number): Promise<void> {
-    return this.runner.stop(id)
+  setOrchestrator(listId: number, agentId: string): void {
+    this.ensureListExists(listId)
+    this.orchestrators.setAgent(listId, this.findAgent(agentId).id)
+    this.publishSettings()
+  }
+
+  setMaxAgents(count: number): void {
+    this.orchestrators.setMaxAgents(count)
+    this.publishSettings()
+  }
+
+  async stop(id: number): Promise<void> {
+    if (!(await this.orchestrator.stop(id))) {
+      await this.runner.stop(id)
+    }
+  }
+
+  // Starts a new session, or continues the given one. The notes are read again for every new session, so the agent gets
+  // them as they are now.
+  private async launch(
+    card: CardView, agent: AgentDefinition, prompt: string, previous: SessionRow | null, options: LaunchOptions = { writable: null }
+  ): Promise<void> {
+    const list = this.db.getLists().find((x) => x.id === getListId(card))
+    const answers = previous ? this.db.getUnreportedDecisions(previous.id) : []
+    const notes = previous ? describeAnswers(answers) : this.contexts.read(list?.name ?? null, agent.provider)
+    const text = [notes?.text, options.context].filter(Boolean).join('\n\n')
+    await this.runner.start(
+      this.withFolder(card), agent, prompt, previous, text ? { source: notes?.source ?? '', text } : null, this.getAccess(card, options),
+      options.orchestratorTools !== undefined || this.orchestrator.isTask(card.id))
+    this.db.markReported(answers)
+  }
+
+  private getOrchestratorSettings(): OrchestratorSettings {
+    return this.orchestrators.read(this.db.getLists().map((x) => x.id))
   }
 
   private ensureIdle(id: number): void {
     if (this.runner.isRunning(id)) {
       throw new BoardError('cardRunning')
     }
+
+    if (this.orchestrator.holds(id)) {
+      throw new BoardError('cardWithOrchestrator')
+    }
   }
 
   private withFolder(card: CardView): CardView {
-    return { ...card, folder: card.folder ?? this.getProjectFolder(card.listId) }
+    return { ...card, folder: card.folder ?? this.getProjectFolder(getListId(card)) }
   }
 
-  // General cards only search the web, so they get no servers.
-  private getAccess({ kind, listId }: CardView): AgentAccess {
-    const list = this.db.getLists().find((x) => x.id === listId)
-    const servers = list && kind === 'code' ? this.connections.read(list.name) : {}
-    return { servers, closedTools: this.connections.getClosedTools(servers), permissions: this.permissions.read() }
+  // General cards only search the web, so they get no servers. An agent that shares the project with others gets none
+  // either, because nothing limits what a server changes. The same goes for deleting files and for git.
+  private getAccess(card: CardView, { writable, canBuild = false, orchestratorTools = [] }: LaunchOptions): AgentAccess {
+    const list = this.db.getLists().find((x) => x.id === getListId(card))
+    const servers = list && card.kind === 'code' && writable === null ? this.connections.read(list.name) : {}
+    return {
+      servers, closedTools: this.connections.getClosedTools(servers), writable, canBuild, orchestratorTools,
+      permissions: writable === null ? this.permissions.read() : { deleteFiles: false, commit: false, push: false }
+    }
   }
 
   private getProjectFolder(listId: number | null): string | null {
@@ -290,6 +373,11 @@ export class BoardService {
   }
 }
 
+// An orchestrator is not in the list of its project.
+function getListId({ listId, orchestrates }: CardView): number | null {
+  return listId ?? orchestrates
+}
+
 function checkListName(name: string): string {
   if (!name.trim()) {
     throw new BoardError('invalidList')
@@ -313,7 +401,7 @@ function checkInput(input: CardInput, projectFolder: string | null = null): Card
   return { title, description: input.description.trim(), kind: input.kind, folder }
 }
 
-function describeAnswers(decisions: DecisionRow[]): Preface | null {
+function describeAnswers(decisions: DecisionRow[]): { source: string; text: string } | null {
   return decisions.length === 0 ? null : {
     source: '',
     text: `The user answered your proposals:\n${decisions.map((x) => `- ${x.state}: ${describeProposal(x)}`).join('\n')}`

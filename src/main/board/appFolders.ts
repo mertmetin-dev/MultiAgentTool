@@ -10,6 +10,7 @@ export class AppFolders {
   // All tools of those servers, as agents reported them.
   readonly knownTools: string
   readonly permissions: string
+  readonly orchestrator: string
 
   constructor(data: string) {
     this.data = data
@@ -17,6 +18,7 @@ export class AppFolders {
     this.connections = join(data, 'mcp.json')
     this.knownTools = join(data, 'mcp-tools.json')
     this.permissions = join(data, 'permissions.json')
+    this.orchestrator = join(data, 'orchestrator.json')
     mkdirSync(data, { recursive: true })
   }
 

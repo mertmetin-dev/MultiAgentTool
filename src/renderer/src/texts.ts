@@ -1,4 +1,4 @@
-import type { BoardErrorCode, McpServer, Result, SessionView, StepView } from '../../shared/types'
+import type { BoardErrorCode, CardView, McpServer, Orchestration, Result, SessionView, StepView, TaskView } from '../../shared/types'
 
 const ERRORS: Record<BoardErrorCode, string> = {
   invalidCard: 'Başlık ya da mesaj boş olamaz.',
@@ -12,6 +12,8 @@ const ERRORS: Record<BoardErrorCode, string> = {
   invalidConnections: 'MCP ayarları okunamadı. Veri klasöründeki mcp.json dosyasını kontrol et.',
   cardRunning: 'Ajan bu kartta çalışıyor. Önce durdur ya da bitmesini bekle.',
   cardNotRunning: 'Bu kartta çalışan bir ajan yok.',
+  cardWithOrchestrator: "Bu kart orchestrator'de. Önce kartı açıp geri al.",
+  noProjectFolder: "Orchestrator için listenin adı bir proje olmalı ve notlarında kod klasörü yazmalı.",
   tooManyRunning: 'Aynı anda çalışabilecek ajan sayısına ulaşıldı. Birinin bitmesini bekle.',
   folderBusy: 'Bu klasörde başka bir ajan çalışıyor.',
   noConversation: 'Devam edilecek bir oturum yok. Kartı sürükleyip bir ajana bırak.',
@@ -41,6 +43,37 @@ export function describeStatus({ state }: SessionView): string {
   }
 }
 
+export interface Status {
+  label: string
+  // Name of the style.
+  look: string
+  isRunning: boolean
+}
+
+// What the card shows. A card without a session or a task has nothing to show.
+export function getStatus({ id, session, decisions }: CardView, orchestrations: Orchestration[]): Status | null {
+  const waiting: Status = { label: 'Cevap bekliyor', look: 'waiting', isRunning: false }
+  const own = orchestrations.find((x) => x.cardId === id)
+  const task = findTask(orchestrations, id)
+  if (session?.state === 'running' || own?.isBusy) {
+    return { label: 'Çalışıyor', look: 'running', isRunning: true }
+  }
+
+  if (own) {
+    return own.tasks.some((x) => x.state === 'running') ? { label: 'Alt ajanlar çalışıyor', look: 'running', isRunning: false } : waiting
+  }
+
+  if (task?.state === 'new' || task?.state === 'waiting') {
+    return { label: task.state === 'new' ? "Orchestrator'de" : 'Sırada', look: 'queued', isRunning: false }
+  }
+
+  return decisions.length > 0 ? waiting : session && { label: describeStatus(session), look: session.state, isRunning: false }
+}
+
+export function findTask(orchestrations: Orchestration[], cardId: number): TaskView | undefined {
+  return orchestrations.flatMap((x) => x.tasks).find((x) => x.cardId === cardId)
+}
+
 // One line that says what the agent is doing.
 export function describeStep({ kind, title, body }: StepView): string {
   const firstLine = body.trimStart().split('\n', 1)[0]
@@ -63,6 +96,10 @@ export function describeStep({ kind, title, body }: StepView): string {
 
       if (title.endsWith('propose_connection')) {
         return `MCP bağlantısı öneriyor · ${body.match(/^name: (.*)/m)?.[1] ?? firstLine}`
+      }
+
+      if (title.endsWith('assign_task')) {
+        return `Görev veriyor · #${body.match(/^task: (.*)/m)?.[1] ?? ''} · ${body.match(/^agent: (.*)/m)?.[1] ?? ''}`
       }
 
       return firstLine ? `${title} · ${firstLine}` : title

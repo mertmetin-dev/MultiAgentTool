@@ -1,8 +1,9 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
-import type { BoardEvent, CardView, StepView } from '../../shared/types'
+import type { BoardEvent, CardView, QuotaWindow, SessionView, StepView } from '../../shared/types'
 import type { AgentDefinition, AgentOptions, ProviderOptions } from '../agents/options'
 import type { AgentAccess, AgentProvider, AgentRequest, AgentStreamParser, AgentUpdate, StepUpdate } from '../agents/provider'
 import { type AppFolders, isSameOrInside, resolveProject } from './appFolders'
@@ -17,9 +18,12 @@ import type { Preface } from './projectContexts'
 const MAX_TEXT_LENGTH = 20_000
 const MAX_ERROR_LENGTH = 2_000
 const QUOTA_TIMEOUT = 30_000
+const QUOTA_AGE = 120_000
 
 interface Run {
-  folder: string
+  // Files and folders no other agent may change in the meantime.
+  claims: string[]
+  isOrchestrated: boolean
   tools: ToolAccess
   process?: ChildProcess
   stopRequested: boolean
@@ -29,6 +33,12 @@ interface Run {
 // Starts the command-line tools, follows their output and stores every step.
 export class AgentRunner {
   private readonly runs = new Map<number, Run>()
+  // What is known about the quota of every provider, and when it was asked for.
+  private readonly quotas = new Map<string, { windows: QuotaWindow[]; checkedAt: number }>()
+  // Called after every run, when the card can be used again.
+  onEnded: (session: SessionView) => void = () => {}
+  // True when the app quits. Nothing starts from then on.
+  isClosing = false
 
   constructor(
     private readonly db: Database,
@@ -48,10 +58,24 @@ export class AgentRunner {
     return this.runs.has(cardId)
   }
 
+  // Whether no running agent may change these files. Null stands for the whole folder.
+  isFree(folder: string, writable: string[] | null): boolean {
+    return !overlaps(toClaims(folder, writable), [...this.runs.values()].flatMap((x) => x.claims))
+  }
+
+  // By the name of the provider. Providers without an answer are missing.
+  async readQuotas(): Promise<Record<string, QuotaWindow[]>> {
+    const used = new Set(this.options.list.map((x) => x.provider))
+    await Promise.all([...used]
+      .filter((x) => Date.now() - (this.quotas.get(x)?.checkedAt ?? 0) > QUOTA_AGE)
+      .map((x) => this.updateQuota(x, this.providers[x])))
+    return Object.fromEntries([...this.quotas].map(([name, { windows }]) => [this.options.providers[name].name, windows]))
+  }
+
   // Sends the prompt to the agent. Continues the given session, or starts a new one when it is null.
   async start(
     card: CardView, agent: AgentDefinition, prompt: string, previous: SessionRow | null, preface: Preface | null,
-    access: AgentAccess
+    access: AgentAccess, isOrchestrated = false
   ): Promise<void> {
     // A conversation can only be continued in the folder it started in.
     const folder = card.kind === 'code' ? resolveProject(previous?.folder ?? card.folder) : this.folders.createWorkspace(card.id)
@@ -60,10 +84,10 @@ export class AgentRunner {
     }
 
     const provider = this.providers[agent.provider]
-    const run = this.reserve(card, folder)
+    const run = this.reserve(card, folder, access, isOrchestrated)
     const request: AgentRequest = {
       model: agent.model, kind: card.kind, prompt: preface ? `${preface.text}\n\n${prompt}` : prompt, externalId: previous?.externalId ?? null,
-      tools: run.tools, setupFolder: this.folders.getSetupFolder(card.id),
+      folder, tools: run.tools, setupFolder: this.folders.getSetupFolder(card.id),
       ...access
     }
 
@@ -97,6 +121,7 @@ export class AgentRunner {
 
   // Agents must not keep working when nobody can see them.
   async stopAll(): Promise<void> {
+    this.isClosing = true
     await Promise.all([...this.runs.values()].map((x) => this.end(x)))
   }
 
@@ -109,21 +134,28 @@ export class AgentRunner {
     await run.completion.promise
   }
 
-  private reserve({ id: cardId, listId }: CardView, folder: string): Run {
+  private reserve(
+    { id: cardId, listId, orchestrates }: CardView, folder: string, { writable, canBuild, orchestratorTools }: AgentAccess, isOrchestrated: boolean
+  ): Run {
     if (this.runs.has(cardId)) {
       throw new BoardError('cardRunning')
     }
 
-    if (this.runs.size >= this.options.maxParallel) {
+    if (!isOrchestrated && [...this.runs.values()].filter((x) => !x.isOrchestrated).length >= this.options.maxParallel) {
       throw new BoardError('tooManyRunning')
     }
 
-    // Two agents in the same folder would overwrite each other's changes.
-    if ([...this.runs.values()].some((x) => isSameOrInside(x.folder, folder) || isSameOrInside(folder, x.folder))) {
+    // Two agents that may change the same files would overwrite each other's work. A build needs all files as they are.
+    const claimed = canBuild ? null : writable
+    if (!this.isFree(folder, claimed)) {
       throw new BoardError('folderBusy')
     }
 
-    const run: Run = { folder, tools: this.tools.grant({ cardId, listId }), stopRequested: false, completion: Promise.withResolvers() }
+    const run: Run = {
+      claims: toClaims(folder, claimed), isOrchestrated,
+      tools: this.tools.grant({ cardId, listId: listId ?? orchestrates, isOrchestrator: orchestratorTools.length > 0 }),
+      stopRequested: false, completion: Promise.withResolvers()
+    }
     this.runs.set(cardId, run)
     return run
   }
@@ -158,6 +190,7 @@ export class AgentRunner {
     // File times can be a little less exact.
     const startedAt = Date.now() - 1000
     let error: string | null = null
+    let hasQuota = false
 
     try {
       const closed = once(child, 'close')
@@ -171,6 +204,7 @@ export class AgentRunner {
       for await (const line of readLines(child.stdout!)) {
         for (const update of parseLine(parser, line)) {
           error = update.type === 'failed' ? update.error : error
+          hasQuota ||= update.type === 'quota'
           this.apply(session, steps, providerName, update)
         }
       }
@@ -196,21 +230,36 @@ export class AgentRunner {
       run.completion.resolve()
     }
 
-    await this.updateQuota(providerName, provider)
+    this.onEnded(toSessionView(session))
+    if (!hasQuota) {
+      await this.updateQuota(providerName, provider)
+    }
   }
 
-  // Only runs after an agent, never on a timer. The session is already closed, so a failure only leaves the old values.
+  // Runs after an agent and before an orchestrator, never on a timer. A failure only leaves the old values.
   private async updateQuota(providerName: string, { quota }: AgentProvider): Promise<void> {
     if (!quota) {
       return
     }
 
+    this.quotas.set(providerName, { windows: this.quotas.get(providerName)?.windows ?? [], checkedAt: Date.now() })
     try {
       const windows = quota.parse(await readOutput(this.options.providers[providerName].command, quota.args, this.folders.data))
-      this.publish({ type: 'quota', provider: this.options.providers[providerName].name, windows })
+      this.saveQuota(providerName, windows)
     } catch (error) {
       console.warn(`Reading the quota of ${providerName} failed`, error)
     }
+  }
+
+  // The output of a run does not say when a window starts again, so that is kept.
+  private saveQuota(providerName: string, windows: QuotaWindow[]): void {
+    const known = this.quotas.get(providerName)
+    const merged = new Map([...(known?.windows ?? []), ...windows].map((x) => [x.name, x]))
+    this.quotas.set(providerName, {
+      windows: [...merged.values()].map((x) => ({ ...known?.windows.find((y) => y.name === x.name), ...x })),
+      checkedAt: known?.checkedAt ?? 0
+    })
+    this.publish({ type: 'quota', provider: this.options.providers[providerName].name, windows })
   }
 
   private apply(session: SessionRow, steps: Map<string, StepView>, providerName: string, update: AgentUpdate): void {
@@ -229,7 +278,7 @@ export class AgentRunner {
         break
 
       case 'quota':
-        this.publish({ type: 'quota', provider: this.options.providers[providerName].name, windows: update.windows })
+        this.saveQuota(providerName, update.windows)
         break
 
       case 'serverTools':
@@ -277,6 +326,14 @@ export class AgentRunner {
     this.db.saveStep(step)
     this.publish({ type: 'step', step: { ...step } })
   }
+}
+
+function toClaims(folder: string, writable: string[] | null): string[] {
+  return writable === null ? [folder] : writable.map((x) => join(folder, x))
+}
+
+export function overlaps(first: string[], second: string[]): boolean {
+  return first.some((x) => second.some((y) => isSameOrInside(x, y) || isSameOrInside(y, x)))
 }
 
 async function startProcess(

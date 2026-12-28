@@ -1,6 +1,6 @@
 import { BookOpen, Trash2 } from 'lucide-react'
 import { type DragEvent, useState } from 'react'
-import type { BoardList, CardView } from '../../shared/types'
+import type { BoardList, CardView, Orchestration } from '../../shared/types'
 import { AddBox } from './AddBox'
 import type { Dragged } from './BoardPage'
 import { Card } from './Card'
@@ -10,13 +10,15 @@ interface ListProps {
   list: BoardList
   cards: CardView[]
   currentSteps: Record<number, string>
+  orchestrations: Orchestration[]
+  allCards: Record<number, CardView>
   selectedId: number | null
   dragged: Dragged | null
   onDrag(dragged: Dragged | null): void
   actions: BoardActions
 }
 
-export function List({ list, cards, currentSteps, selectedId, dragged, onDrag, actions }: ListProps) {
+export function List({ list, cards, currentSteps, orchestrations, allCards, selectedId, dragged, onDrag, actions }: ListProps) {
   const [isDropTarget, setIsDropTarget] = useState(false)
   const { source, projectFolder } = list.context
   const isDragged = dragged?.type === 'list' && dragged.id === list.id
@@ -76,6 +78,8 @@ export function List({ list, cards, currentSteps, selectedId, dragged, onDrag, a
               card={card}
               projectFolder={projectFolder}
               currentStep={currentSteps[card.id] ?? ''}
+              orchestrations={orchestrations}
+              cards={allCards}
               isSelected={card.id === selectedId}
               isDragged={dragged?.type === 'card' && dragged.id === card.id}
               onDragStart={(x) => startDrag(x, card.title, () => onDrag({ type: 'card', id: card.id }))}

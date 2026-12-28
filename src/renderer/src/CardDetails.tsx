@@ -1,15 +1,16 @@
 import { ArrowUp, X } from 'lucide-react'
 import { useState } from 'react'
-import type { CardView, ConnectionProposal } from '../../shared/types'
+import type { CardView, ConnectionProposal, Orchestration } from '../../shared/types'
 import type { Selection } from './boardState'
 import { CodeSettings } from './CodeSettings'
 import { Steps } from './Steps'
-import { describeServer, formatStart, formatTokens, getVariables } from './texts'
+import { describeServer, findTask, formatStart, formatTokens, getVariables } from './texts'
 import type { BoardActions } from './useBoard'
 
 interface CardDetailsProps {
   card: CardView
   selection: Selection
+  orchestrations: Orchestration[]
   projects: string[]
   // Folder with the code of the list the card is in.
   projectFolder: string | null
@@ -18,10 +19,15 @@ interface CardDetailsProps {
   actions: BoardActions
 }
 
-export function CardDetails({ card, selection, projects, projectFolder, reply, onReplyChange, actions }: CardDetailsProps) {
+export function CardDetails({ card, selection, orchestrations, projects, projectFolder, reply, onReplyChange, actions }: CardDetailsProps) {
   const { edits, history } = selection
   const { session } = card
   const isRunning = session?.state === 'running'
+  const ownOrchestration = orchestrations.find((x) => x.cardId === card.id)
+  const task = findTask(orchestrations, card.id)?.state
+  const isQueued = task === 'new' || task === 'waiting'
+  // Nothing can be changed while an agent or an orchestrator has the card.
+  const isLocked = isRunning || isQueued || ownOrchestration !== undefined
 
   async function send() {
     if (reply.trim() && (await actions.reply(card.id, reply))) {
@@ -35,7 +41,7 @@ export function CardDetails({ card, selection, projects, projectFolder, reply, o
         <textarea
           className="title"
           value={edits.title}
-          readOnly={isRunning}
+          readOnly={isLocked}
           rows={1}
           aria-label="Başlık"
           onChange={(x) => actions.edit({ title: x.target.value })}
@@ -65,7 +71,7 @@ export function CardDetails({ card, selection, projects, projectFolder, reply, o
             <textarea
               className="description"
               value={edits.description}
-              readOnly={isRunning}
+              readOnly={isLocked}
               placeholder="Ajana gidecek ayrıntılar"
               aria-label="Görev"
               onChange={(x) => actions.edit({ description: x.target.value })}
@@ -75,14 +81,14 @@ export function CardDetails({ card, selection, projects, projectFolder, reply, o
               folder={edits.folder}
               projects={projects}
               projectFolder={projectFolder}
-              isDisabled={isRunning}
+              isDisabled={isLocked}
               onChange={actions.edit}
               onPickFolder={actions.pickFolder}
             />
           </>
         )}
 
-        {!isRunning && (
+        {!isLocked && (
           <div className="buttons">
             <button className="soft" onClick={() => void actions.save()}>Kaydet</button>
             <DeleteButton onDelete={() => void actions.remove(card.id)} />
@@ -99,16 +105,18 @@ export function CardDetails({ card, selection, projects, projectFolder, reply, o
         ))}
       </div>
 
-      {isRunning && (
+      {isLocked && (
         <div className="detailsFooter">
-          <button className="soft danger" onClick={() => void actions.stop(card.id)}>Ajanı durdur</button>
+          <button className="soft danger" onClick={() => void actions.stop(card.id)}>
+            {ownOrchestration ? "Orchestrator'ü ve alt ajanlarını durdur" : isQueued ? "Kartı orchestrator'den geri al" : 'Ajanı durdur'}
+          </button>
         </div>
       )}
-      {!isRunning && session?.canContinue && (
+      {!isRunning && !isQueued && !ownOrchestration?.isBusy && session?.canContinue && (
         <div className="detailsFooter reply">
           <textarea
             value={reply}
-            placeholder="Ajana yaz, aynı oturum devam etsin"
+            placeholder={card.orchestrates === null ? 'Ajana yaz, aynı oturum devam etsin' : "Orchestrator'e yaz, aynı oturum devam etsin"}
             aria-label="Yanıt"
             rows={1}
             onChange={(x) => onReplyChange(x.target.value)}

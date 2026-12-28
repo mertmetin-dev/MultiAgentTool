@@ -21,12 +21,23 @@ export interface Board {
   proposeDecision(cardId: number, listId: number | null, text: string): boolean
   getServers(): Record<string, McpServer>
   proposeConnection(cardId: number, listId: number | null, name: string, server: McpServer, reason: string): ConnectionAnswer
+  orchestrator: OrchestratorTools
 }
+
+// What the orchestrator of a project can do with its tasks.
+export interface OrchestratorTools {
+  describeTools(): object[]
+  // Returns undefined when there is no such tool. Throws a refusal the agent gets to read.
+  callTool(listId: number, name: string, input: unknown): string | undefined
+}
+
+export class Refusal extends Error {}
 
 // The card an agent works on. The list is the one it was started from, null when it has none.
 interface Owner {
   cardId: number
   listId: number | null
+  isOrchestrator: boolean
 }
 
 // What an agent needs to reach the tools. The token only works while the agent runs.
@@ -36,7 +47,8 @@ export interface ToolAccess {
 }
 
 // Lets running agents add cards to the board and propose decisions and connections. Speaks the Model Context Protocol
-// (MCP) over HTTP, only on this computer. Agents can not start, change or delete anything.
+// (MCP) over HTTP, only on this computer. Agents can not start, change or delete
+// anything. Only an orchestrator can start agents, for the cards the user gave to it.
 export class BoardTools {
   private readonly tokens = new Map<string, Owner>()
   private readonly server: Server
@@ -114,7 +126,12 @@ export class BoardTools {
       case 'ping':
         return {}
       case 'tools/list':
-        return { tools: [this.describeAddCard(), describeProposeDecision(), this.describeProposeConnection()] }
+        return {
+          tools: [
+            this.describeAddCard(), describeProposeDecision(), this.describeProposeConnection(),
+            ...(owner.isOrchestrator ? this.board.orchestrator.describeTools() : [])
+          ]
+        }
       case 'tools/call':
         return this.call(getText(params, 'name'), get(params, 'arguments'), owner)
       default:
@@ -131,7 +148,24 @@ export class BoardTools {
       case 'propose_connection':
         return this.proposeConnection(input, owner)
       default:
-        return undefined
+        return this.orchestrate(tool, input, owner)
+    }
+  }
+
+  private orchestrate(tool: string | undefined, input: unknown, { listId, isOrchestrator }: Owner): object | undefined {
+    if (!isOrchestrator || tool === undefined || listId === null) {
+      return undefined
+    }
+
+    try {
+      const text = this.board.orchestrator.callTool(listId, tool, input)
+      return text === undefined ? undefined : answer(text)
+    } catch (error) {
+      if (error instanceof Refusal) {
+        return answer(error.message, true)
+      }
+
+      throw error
     }
   }
 

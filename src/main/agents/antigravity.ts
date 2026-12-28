@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import { readdirSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { McpServer, QuotaWindow, StepState } from '../../shared/types'
+import { isSameOrInside } from '../board/appFolders'
 import { get, getList, getNumber, getText, toReadableText } from './json'
 import type { ProviderOptions } from './options'
 import { type AgentProvider, type AgentRequest, type AgentStreamParser, type AgentUpdate, TOOL_SERVER } from './provider'
@@ -48,15 +49,34 @@ function getSettings(request: AgentRequest, options: ProviderOptions): string {
   return JSON.stringify({
     permissions: {
       allow: [
-        ...options.codeRules!.allow, ...rules.flatMap((x) => x.allow),
+        ...options.codeRules!.allow, ...rules.flatMap((x) => x.allow), ...toRules(TOOL_SERVER, request.orchestratorTools),
         ...Object.entries(request.servers).flatMap(([name, x]) => toRules(name, x.allowedTools))
       ],
       deny: [
-        ...options.codeRules!.deny, ...rules.flatMap((x) => x.deny),
+        ...options.codeRules!.deny, ...rules.flatMap((x) => x.deny), ...getLimits(request, options),
         ...Object.entries(request.closedTools).flatMap(([name, x]) => toRules(name, x))
       ]
     }
   })
+}
+
+// The tool can not be told to change only certain files, but it keeps away from everything that is denied by name.
+// So an agent can still add a file in a new place, but not change what is there.
+function getLimits({ folder, writable, canBuild }: AgentRequest, { limits }: ProviderOptions): string[] {
+  if (writable === null) {
+    return []
+  }
+
+  const files = writable.length === 0 ? ['*'] : getOthers(folder, writable.map((x) => join(folder, x)))
+  return [...files.map((x) => `write_file(${x})`), ...(canBuild ? [] : limits.builds)]
+}
+
+// Everything in the folder that is not on the way to one of the paths.
+function getOthers(folder: string, paths: string[]): string[] {
+  return readdirSync(folder).map((x) => join(folder, x)).flatMap((path) =>
+    paths.some((x) => isSameOrInside(path, x)) ? []
+      : paths.some((x) => isSameOrInside(x, path)) && existsSync(path) && statSync(path).isDirectory() ? getOthers(path, paths)
+        : [path])
 }
 
 // The tool does not fill in environment variables itself. The file is private and removed after the run.
@@ -185,9 +205,10 @@ function parseQuota(output: string): QuotaWindow[] {
   return getList(get(get(root, 'command'), 'data'), 'groups')
     .flatMap((group) => getList(group, 'buckets'))
     .flatMap((bucket) => {
+      const resets = getText(bucket, 'reset_time')
       const name = QUOTA_WINDOWS[getText(bucket, 'id') ?? '']
       return name !== undefined && typeof get(bucket, 'remaining_fraction') === 'number'
-        ? [{ name, utilization: 1 - getNumber(bucket, 'remaining_fraction') }]
+        ? [{ name, utilization: 1 - getNumber(bucket, 'remaining_fraction'), ...(resets && { resets }) }]
         : []
     })
 }
