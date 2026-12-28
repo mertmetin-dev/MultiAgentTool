@@ -9,7 +9,7 @@ import { BoardError } from './boardError'
 const MAX_LENGTH = 400_000
 
 // The line that names the folder with the code, such as "- **Proje klasörü:** `/path/to/project`".
-const PROJECT_FOLDER = /^[\s>*-]*Proje klasörü\**\s*:\**\s*(?:`([^`\n]+)`|([^`\n]+?)\s*$)/im
+const PROJECT_FOLDER = /^[\s>*-]*Proje klasörü\**\s*:\**\s*(?:`([^`\n]+)`|([^`\n]+?)\s*$)/gim
 
 const MEMORY_FILE = 'MEMORY.md'
 const DECISIONS_HEADING = '## Uygulamada onaylanan kararlar'
@@ -41,6 +41,13 @@ export class ProjectContexts {
   // Names of all projects that have notes.
   getProjects(): string[] {
     return this.listProjects().filter((x) => this.findProject(x)).sort((a, b) => a.localeCompare(b))
+  }
+
+  // Code folders named in the notes of the projects.
+  getProjectFolders(): string[] {
+    return this.getProjects()
+      .map((x) => this.describe(x).projectFolder)
+      .filter((x) => x !== null)
   }
 
   describe(listName: string): ListContext {
@@ -131,9 +138,11 @@ function readNotes({ files }: Source): string {
 
 function findProjectFolder({ files }: Source): string | null {
   for (const file of files) {
-    const match = readFileSync(file, 'utf8').match(PROJECT_FOLDER)
-    if (match) {
-      return resolveProject(match[1] ?? match[2])
+    for (const match of readFileSync(file, 'utf8').matchAll(PROJECT_FOLDER)) {
+      const folder = resolveProject(match[1] ?? match[2])
+      if (folder) {
+        return folder
+      }
     }
   }
 

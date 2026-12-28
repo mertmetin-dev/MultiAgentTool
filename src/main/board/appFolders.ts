@@ -1,8 +1,6 @@
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
-
-const PROJECTS = join(homedir(), 'Projects')
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 
 export class AppFolders {
   readonly data: string
@@ -48,13 +46,42 @@ export class AppFolders {
   }
 }
 
-export function getProjects(): string[] {
-  return existsSync(PROJECTS)
-    ? readdirSync(PROJECTS, { withFileTypes: true })
-        .filter((x) => x.isDirectory() && !x.name.startsWith('.'))
-        .map((x) => join(PROJECTS, x.name))
-        .sort((a, b) => a.localeCompare(b))
-    : []
+// Collects every valid project folder from the configured parent folders and the given paths.
+export function getProjects(roots: string[] = [], extra: (string | null)[] = []): string[] {
+  const seen = new Set<string>()
+  const folders: string[] = []
+
+  for (const candidate of [...extra, ...roots.flatMap(readSubfolders)]) {
+    const path = resolveProject(candidate)
+    const target = path && tryRealpath(path)
+    if (path && target && !seen.has(target)) {
+      seen.add(target)
+      folders.push(path)
+    }
+  }
+
+  return folders.sort((a, b) => basename(a).localeCompare(basename(b)) || a.localeCompare(b))
+}
+
+function readSubfolders(folder: string): string[] {
+  try {
+    const path = expandHome(folder.trim())
+    return existsSync(path)
+      ? readdirSync(path, { withFileTypes: true })
+          .filter((x) => !x.name.startsWith('.'))
+          .map((x) => join(path, x.name))
+      : []
+  } catch {
+    return []
+  }
+}
+
+function tryRealpath(path: string): string | null {
+  try {
+    return realpathSync(path)
+  } catch {
+    return null
+  }
 }
 
 // Returns the full path, or null when agents must not work there.

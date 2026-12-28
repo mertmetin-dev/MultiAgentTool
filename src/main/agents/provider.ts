@@ -35,6 +35,8 @@ export interface AgentProvider {
   // Finds out after the run which MCP servers were reached, when the output does not say it.
   readServers?(request: AgentRequest, startedAt: number): AgentUpdate[]
   createParser(inputTokens: number, outputTokens: number): AgentStreamParser
+  // A separate call that runs no model, for tools that leave the quota out of the output of a run.
+  quota?: { args: string[]; parse(output: string): QuotaWindow[] }
 }
 
 export interface AgentStreamParser {

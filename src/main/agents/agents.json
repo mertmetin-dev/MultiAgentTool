@@ -2,6 +2,9 @@
   "maxParallel": 2,
   "mainFolder": "~/Agents",
   "projectsFolder": "Projects",
+  "codeFolders": [
+    "~/Projects"
+  ],
   "contextFiles": [
     "CLAUDE.md",
     "GEMINI.md",

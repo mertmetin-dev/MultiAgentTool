@@ -117,11 +117,14 @@ svg {
 .header h2 {
   font-size: 15px;
   font-weight: 700;
+  white-space: nowrap;
 }
 
 .quotas {
   display: flex;
-  gap: 22px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 2px 22px;
 }
 
 .quota {
@@ -401,7 +404,8 @@ input.listName {
 
 @media (prefers-reduced-motion: reduce) {
   .pulse,
-  .agentBar {
+  .agentBar,
+  .startPanel {
     animation: none;
   }
 }
@@ -425,7 +429,8 @@ input.listName {
 }
 
 /* The agents a dragged card can be dropped on. Lies above the board, so nothing moves under the pointer. */
-.agentBar {
+.agentBar,
+.startPanel {
   position: absolute;
   right: 16px;
   bottom: 16px;
@@ -437,8 +442,33 @@ input.listName {
   border-radius: 18px;
   background: var(--surface);
   box-shadow: 0 12px 40px -8px var(--shadow-strong);
-  text-align: center;
   animation: rise 0.16s ease-out;
+}
+
+.agentBar {
+  text-align: center;
+}
+
+/* Takes the place of the agents after a card was dropped on one. */
+.startPanel {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 16px;
+}
+
+.startAgent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.startPanel textarea {
+  min-height: 84px;
+  max-height: 30vh;
+}
+
+.startPanel .buttons {
+  justify-content: flex-end;
 }
 
 .agentBar > div {

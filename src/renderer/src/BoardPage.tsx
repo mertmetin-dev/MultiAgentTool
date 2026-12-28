@@ -3,6 +3,7 @@ import type { AgentInfo } from '../../shared/types'
 import { AddBox } from './AddBox'
 import type { BoardState } from './boardState'
 import { List } from './List'
+import { StartPanel } from './StartPanel'
 import type { BoardActions } from './useBoard'
 
 export interface Dragged {
@@ -10,14 +11,27 @@ export interface Dragged {
   id: number
 }
 
+// A card that was dropped on an agent, but is not sent yet.
+export interface PendingStart {
+  cardId: number
+  agentId: string
+}
+
 interface BoardPageProps {
   state: BoardState
+  pending: PendingStart | null
+  // What the user wrote for the agent, per card.
+  notes: Record<number, string>
+  onPendingChange(pending: PendingStart | null): void
+  onNoteChange(cardId: number, text: string): void
   actions: BoardActions
 }
 
-export function BoardPage({ state, actions }: BoardPageProps) {
+export function BoardPage({ state, pending, notes, onPendingChange, onNoteChange, actions }: BoardPageProps) {
   const [dragged, setDragged] = useState<Dragged | null>(null)
   const isIdleCard = dragged?.type === 'card' && state.cards[dragged.id]?.session?.state !== 'running'
+  const pendingCard = pending && state.cards[pending.cardId]
+  const pendingAgent = pending && state.agents.find((x) => x.id === pending.agentId)
 
   const unusedNames = state.listNames.filter((x) => !state.lists.some((list) => list.name.toLowerCase() === x.toLowerCase()))
 
@@ -32,6 +46,14 @@ export function BoardPage({ state, actions }: BoardPageProps) {
       event.preventDefault()
       setDragged(null)
       void actions.moveList(dragged.id, findListIndex(event))
+    }
+  }
+
+  // The panel stays open with its text when the start is refused.
+  async function send({ cardId, agentId }: PendingStart) {
+    if (await actions.start(cardId, agentId, notes[cardId] ?? '')) {
+      onNoteChange(cardId, '')
+      onPendingChange(null)
     }
   }
 
@@ -57,7 +79,7 @@ export function BoardPage({ state, actions }: BoardPageProps) {
 
       {isIdleCard && (
         <footer className="agentBar">
-          <p className="muted">Başlatmak için kartı bir modele bırak</p>
+          <p className="muted">Kartı bir modele bırak, göndermeden önce ek bilgi yazabilirsin</p>
           <div>
             {state.agents.map((agent) => (
               <AgentTarget
@@ -65,12 +87,24 @@ export function BoardPage({ state, actions }: BoardPageProps) {
                 agent={agent}
                 onDrop={() => {
                   setDragged(null)
-                  void actions.start(dragged.id, agent.id)
+                  onPendingChange({ cardId: dragged.id, agentId: agent.id })
                 }}
               />
             ))}
           </div>
         </footer>
+      )}
+
+      {!isIdleCard && pending && pendingCard && pendingAgent && (
+        <StartPanel
+          key={`${pending.cardId} ${pending.agentId}`}
+          card={pendingCard}
+          agent={pendingAgent}
+          note={notes[pending.cardId] ?? ''}
+          onNoteChange={(text) => onNoteChange(pending.cardId, text)}
+          onSend={() => send(pending)}
+          onCancel={() => onPendingChange(null)}
+        />
       )}
     </div>
   )

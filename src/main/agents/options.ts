@@ -40,6 +40,8 @@ export interface AgentOptions {
   mainFolder: string
   // Folder inside the main folder with one folder per project. All providers share it.
   projectsFolder: string
+  // Folders whose subfolders are offered as projects for code.
+  codeFolders?: string[]
   // Files with notes that agents get to read, in this order.
   contextFiles: string[]
   list: AgentDefinition[]
@@ -49,5 +51,5 @@ export interface AgentOptions {
 // Uses the built-in agents.json unless the data folder has its own copy.
 export function loadAgentOptions(dataFolder: string): AgentOptions {
   const customFile = join(dataFolder, 'agents.json')
-  return existsSync(customFile) ? (JSON.parse(readFileSync(customFile, 'utf8')) as AgentOptions) : defaults
+  return existsSync(customFile) ? { ...defaults, ...(JSON.parse(readFileSync(customFile, 'utf8')) as AgentOptions) } : defaults
 }

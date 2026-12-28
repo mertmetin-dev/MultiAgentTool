@@ -163,6 +163,7 @@ export interface BoardSnapshot {
 export type BoardEvent =
   // All lists, from left to right.
   | { type: 'lists'; lists: BoardList[] }
+  | { type: 'projects'; projects: string[]; listNames: string[] }
   | { type: 'card'; card: CardView }
   | { type: 'cardDeleted'; cardId: number }
   // All decisions of the card that still wait for an answer.
@@ -206,7 +207,8 @@ export interface BoardApi {
   update(cardId: number, input: CardInput): Promise<Result<void>>
   remove(cardId: number): Promise<Result<void>>
   move(cardId: number, listId: number, index: number): Promise<Result<void>>
-  start(cardId: number, agentId: string): Promise<Result<void>>
+  // The agent gets the note after the text of the card. It can be empty.
+  start(cardId: number, agentId: string, note: string): Promise<Result<void>>
   // Returns the id of the card that holds the session.
   startNew(input: SessionInput): Promise<Result<number>>
   reply(cardId: number, text: string): Promise<Result<void>>

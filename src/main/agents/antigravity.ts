@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { McpServer, StepState } from '../../shared/types'
+import type { McpServer, QuotaWindow, StepState } from '../../shared/types'
 import { get, getList, getNumber, getText, toReadableText } from './json'
 import type { ProviderOptions } from './options'
 import { type AgentProvider, type AgentRequest, type AgentStreamParser, type AgentUpdate, TOOL_SERVER } from './provider'
@@ -10,6 +10,9 @@ import { addRules, getPermissionRules } from './rules'
 
 // The tool writes a file per MCP tool here, again in every run, for every server it reached.
 const REACHED_SERVERS = join(homedir(), '.gemini', 'antigravity-cli', 'mcp')
+
+// The quota shared by the Gemini models, with the names Claude uses for the same windows.
+const QUOTA_WINDOWS: Record<string, string | undefined> = { 'gemini-5h': 'five_hour', 'gemini-weekly': 'seven_day' }
 
 // Runs the installed Antigravity CLI. The tool signs in on its own; this app never reads its login.
 export const antigravityProvider: AgentProvider = {
@@ -34,7 +37,8 @@ export const antigravityProvider: AgentProvider = {
   }),
   getInput: () => null,
   readServers: ({ servers }, startedAt) => readServers(REACHED_SERVERS, Object.keys(servers), startedAt),
-  createParser: (inputTokens, outputTokens) => new AntigravityStreamParser(inputTokens, outputTokens)
+  createParser: (inputTokens, outputTokens) => new AntigravityStreamParser(inputTokens, outputTokens),
+  quota: { args: ['-p', '/usage', '--output-format', 'json', '--no-server'], parse: parseQuota }
 }
 
 // A tool that is denied by name only fails. Any other tool without permission would end the session without an answer.
@@ -172,6 +176,20 @@ export class AntigravityStreamParser implements AgentStreamParser {
       ? [{ type: 'failed', error: `Stopped without an answer, because this permission is missing: ${[...denied].join(', ')}` }]
       : []
   }
+}
+
+// The shape is not documented. The tool reports what is left, and also the quota of models this app does not use.
+function parseQuota(output: string): QuotaWindow[] {
+  // Warnings can come before the JSON, and can have braces inside their lines.
+  const root: unknown = JSON.parse(output.slice(Math.max(0, output.search(/^\{/m))))
+  return getList(get(get(root, 'command'), 'data'), 'groups')
+    .flatMap((group) => getList(group, 'buckets'))
+    .flatMap((bucket) => {
+      const name = QUOTA_WINDOWS[getText(bucket, 'id') ?? '']
+      return name !== undefined && typeof get(bucket, 'remaining_fraction') === 'number'
+        ? [{ name, utilization: 1 - getNumber(bucket, 'remaining_fraction') }]
+        : []
+    })
 }
 
 function readState(state: string | undefined): StepState {

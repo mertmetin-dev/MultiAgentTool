@@ -94,6 +94,9 @@ function applyEvent(state: BoardState, event: BoardEvent): BoardState {
     case 'lists':
       return { ...state, lists: event.lists }
 
+    case 'projects':
+      return { ...state, projects: event.projects, listNames: event.listNames }
+
     case 'settings':
       return { ...state, settings: state.settings && { ...state.settings, ...event.settings } }
 

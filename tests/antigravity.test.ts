@@ -102,6 +102,22 @@ test('a missing permission without an answer is a failure', () => {
   expect(parser.parse(result)).toEqual([])
 })
 
+test('the quota is what is used of the limits for Gemini models', () => {
+  const { args, parse } = antigravityProvider.quota!
+  expect(args).not.toContain('--disable-slash-commands')
+  expect(parse(`warning: Invalid rules found:\n    • unsandboxed(print(f'{len(x)}'))\n${JSON.stringify({
+    status: 'SUCCESS',
+    command: { name: 'usage', data: { groups: [
+      { name: 'Gemini Models', buckets: [
+        { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.75, reset_time: '2026-12-31T15:04:28Z' },
+        { id: 'gemini-5h', window: '5h', remaining_fraction: 1 }
+      ] },
+      { name: 'Claude and GPT models', buckets: [{ id: '3p-weekly', window: 'weekly', remaining_fraction: 0.5 }] }
+    ] } }
+  })}`)).toEqual([{ name: 'seven_day', utilization: 0.25 }, { name: 'five_hour', utilization: 0 }])
+  expect(parse('{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h"}]}]}}}')).toEqual([])
+})
+
 test('an unsuccessful result is a failure', () => {
   expect(parser.parse('{"event":"result","result":{"status":"ERROR","error":"No quota"}}'))
     .toEqual([{ type: 'failed', error: 'No quota' }])

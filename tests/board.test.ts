@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, beforeEach, expect, test } from 'vitest'
+import { antigravityProvider } from '../src/main/agents/antigravity'
 import { claudeProvider } from '../src/main/agents/claude'
 import type { AgentOptions } from '../src/main/agents/options'
 import { AgentRunner } from '../src/main/board/agentRunner'
@@ -14,6 +15,7 @@ import { Connections } from '../src/main/board/connections'
 import { Database } from '../src/main/board/database'
 import { PermissionStore } from '../src/main/board/permissions'
 import { ProjectContexts } from '../src/main/board/projectContexts'
+import { boardReducer, emptyBoard } from '../src/renderer/src/boardState'
 import type { BoardErrorCode, BoardEvent, CardView, McpServer, SessionView } from '../src/shared/types'
 
 // Runs the board with small shell scripts in place of the real command-line tools.
@@ -40,8 +42,13 @@ beforeEach(async () => {
   const slow = writeScript('slow', `${ANSWER}\nsleep 60 &\necho $! > '${root}/child.txt'\nwait`)
   const broken = writeScript('broken', "echo 'not signed in' >&2\nexit 3")
   const where = writeScript('where', `pwd > '${root}/folder.txt'\necho "$@" > '${root}/arguments.txt'\n${ANSWER}`)
-  const commands = { quick, other: quick, where, slow, slow2: slow, slow3: slow, broken, missing: 'no-such-command-here' }
+  // The metered agents answer a separate call for the quota, which has to close its input.
+  const usage = '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}]}}}'
+  const metered = writeScript('metered', `if [ "$2" = /usage ]; then\ncat > /dev/null\necho '${usage}'\nelse\n${ANSWER}\nfi`)
+  const unmetered = writeScript('unmetered', `if [ "$2" = /usage ]; then\necho x >> '${root}/calls.txt'\nexit 1\nfi\n${ANSWER}`)
+  const commands = { quick, other: quick, where, slow, slow2: slow, slow3: slow, broken, metered, unmetered, missing: 'no-such-command-here' }
   const names = Object.keys(commands)
+  const getProvider = (name: string) => name.endsWith('metered') ? { ...claudeProvider, quota: antigravityProvider.quota } : claudeProvider
 
   const rule = (name: string) => ({
     open: { allow: [`open-${name}`], deny: [], note: '' }, blocked: { allow: [], deny: [`no-${name}`], note: '' }
@@ -51,6 +58,7 @@ beforeEach(async () => {
     maxParallel: 2,
     mainFolder: join(root, 'main'),
     projectsFolder: 'Projects',
+    codeFolders: [join(root, 'projects')],
     contextFiles: ['CLAUDE.md', 'MEMORY.md'],
     list: names.map((x) => ({ id: x, name: x, provider: x, model: 'test' })),
     providers: Object.fromEntries(Object.entries(commands).map(([name, command]) =>
@@ -68,7 +76,7 @@ beforeEach(async () => {
     proposeConnection: (...proposal) => board.proposeConnection(...proposal)
   })
   await tools.open()
-  runner = new AgentRunner(db, options, Object.fromEntries(names.map((x) => [x, claudeProvider])), folders, tools, connections, (x) => events.push(x))
+  runner = new AgentRunner(db, options, Object.fromEntries(names.map((x) => [x, getProvider(x)])), folders, tools, connections, (x) => events.push(x))
   board = new BoardService(db, runner, options, new ProjectContexts(options), connections, new PermissionStore(folders.permissions), (x) => events.push(x))
   board.addList('Demo')
   board.addList('Second')
@@ -98,6 +106,21 @@ test('starting an agent sends the task and stores the answer', async () => {
   const history = board.getSessions(card.id)
   expect(history).toHaveLength(1)
   expect(history[0].steps.map((x) => x.kind)).toEqual(['user', 'text'])
+})
+
+test('a note for the agent follows the text of the card and does not change the card', async () => {
+  const card = board.create(todo(), { title: 'Title', description: 'Details', kind: 'general', folder: null })
+  await board.start(card.id, 'quick', ' Only the login page\n')
+  await waitForEnd(card.id)
+
+  expect(read('prompt.txt')).toBe('Task: Title\n\nDetails\n\nOnly the login page')
+  expect(board.getSessions(card.id)[0].steps[0]).toMatchObject({ kind: 'user', body: 'Task: Title\n\nDetails\n\nOnly the login page' })
+  expect(find(card.id)).toMatchObject({ title: 'Title', description: 'Details' })
+
+  const short = create('Short')
+  await board.start(short.id, 'quick', ' ')
+  await waitForEnd(short.id)
+  expect(read('prompt.txt')).toBe('Task: Short')
 })
 
 test('a session can start without a card on the board', async () => {
@@ -459,6 +482,40 @@ test('home and missing folders in the notes give no access to code', () => {
   }
 })
 
+test('all projects from code folders, project notes and cards are listed once', () => {
+  const local = join(root, 'projects', 'MonetPlatformer')
+  const external = join(root, 'volumes', 'Anchor')
+  const picked = join(root, 'other', 'Zebra')
+  for (const folder of [local, external, picked, join(root, 'projects', '.hidden')]) {
+    mkdirSync(folder, { recursive: true })
+  }
+  writeFileSync(join(root, 'projects', 'notes.txt'), 'not a folder')
+  symlinkSync(external, join(root, 'projects', 'AnchorLink'))
+
+  // A rule with an example path does not hide the real folder in MEMORY.md.
+  writeNotes('Projects/ExternalGame/CLAUDE.md', 'Format: `Proje klasörü: <path>`')
+  writeNotes('Projects/ExternalGame/MEMORY.md', `Proje klasörü: ${external}`)
+  writeNotes('Projects/MonetPlatformer/MEMORY.md', `Proje klasörü: ${local}`)
+  writeNotes('Projects/Unmounted/MEMORY.md', `Proje klasörü: ${join(root, 'missing')}`)
+  board.create(todo(), { title: 'Custom', description: '', kind: 'code', folder: picked })
+
+  expect(board.getProjects()).toEqual([external, local, picked])
+
+  events = []
+  board.publishProjects()
+  const event = events.find((x) => x.type === 'projects')!
+  expect(event).toEqual({
+    type: 'projects',
+    projects: [external, local, picked],
+    listNames: ['ExternalGame', 'MonetPlatformer', 'Unmounted']
+  })
+  const loaded = { ...emptyBoard, isLoaded: true }
+  expect(boardReducer(loaded, { type: 'event', event })).toMatchObject({
+    projects: [external, local, picked],
+    listNames: ['ExternalGame', 'MonetPlatformer', 'Unmounted']
+  })
+})
+
 test('moving a card starts nothing', () => {
   const card = create('Task')
   create('Other')
@@ -549,6 +606,20 @@ test('a failing command shows its error output', async () => {
   await board.start(card.id, 'broken')
 
   expect(await waitForEnd(card.id)).toMatchObject({ state: 'failed', error: 'not signed in' })
+})
+
+test('the quota is read after a run when the output leaves it out', async () => {
+  const quotas = () => events.filter((x) => x.type === 'quota')
+  const failing = create('Failing')
+  await board.start(failing.id, 'unmetered')
+  expect((await waitForEnd(failing.id)).state).toBe('finished')
+  await expect.poll(() => existsSync(join(root, 'calls.txt'))).toBe(true)
+  expect(quotas()).toEqual([])
+
+  const card = create('Task')
+  await board.start(card.id, 'metered')
+  expect((await waitForEnd(card.id)).state).toBe('finished')
+  await expect.poll(quotas).toEqual([{ type: 'quota', provider: 'metered', windows: [{ name: 'five_hour', utilization: 0.25 }] }])
 })
 
 test('a missing command is refused and can be tried again', async () => {

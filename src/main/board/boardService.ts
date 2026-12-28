@@ -2,7 +2,7 @@ import type { BoardEvent, BoardList, CardInput, CardView, McpServer, Permissions
 import type { AgentDefinition, AgentOptions } from '../agents/options'
 import type { AgentAccess } from '../agents/provider'
 import type { AgentRunner } from './agentRunner'
-import { resolveProject } from './appFolders'
+import { getProjects, resolveProject } from './appFolders'
 import { BoardError } from './boardError'
 import type { ConnectionAnswer } from './boardTools'
 import { type Connections, isSame } from './connections'
@@ -27,6 +27,13 @@ export class BoardService {
 
   getLists(): BoardList[] {
     return this.db.getLists().map((x) => ({ ...x, context: this.contexts.describe(x.name) }))
+  }
+
+  getProjects(): string[] {
+    return getProjects(this.options.codeFolders, [
+      ...this.contexts.getProjectFolders(),
+      ...this.db.getCards().map((x) => x.folder)
+    ])
   }
 
   addList(name: string): void {
@@ -94,8 +101,8 @@ export class BoardService {
     }
   }
 
-  // Starts a new session for a card. Only called when the user drops it on an agent.
-  async start(id: number, agentId: string): Promise<void> {
+  // Starts a new session for a card. Only called when the user sends it to an agent, with a note for this session.
+  async start(id: number, agentId: string, note = ''): Promise<void> {
     const card = this.db.findCard(id)
     if (!card) {
       return
@@ -107,7 +114,7 @@ export class BoardService {
     // Read again for every start, so the agent gets the notes as they are now.
     const list = this.db.getLists().find((x) => x.id === card.listId)
     const notes = this.contexts.read(list?.name ?? null, agent.provider)
-    await this.runner.start(this.withFolder(card), agent, buildPrompt(card), null, notes, this.getAccess(card))
+    await this.runner.start(this.withFolder(card), agent, buildPrompt(card, note), null, notes, this.getAccess(card))
   }
 
   // Starts a session without a card on the board. Only called when the user asks for it.
@@ -264,6 +271,10 @@ export class BoardService {
     this.publish({ type: 'lists', lists: this.getLists() })
   }
 
+  publishProjects(): void {
+    this.publish({ type: 'projects', projects: this.getProjects(), listNames: this.contexts.getProjects() })
+  }
+
   publishSettings(): void {
     this.publish({ type: 'settings', settings: this.getSettings() })
   }
@@ -313,6 +324,6 @@ function describeProposal({ text, connection }: DecisionRow): string {
   return connection ? `connection to the MCP server ${connection.name}` : text
 }
 
-function buildPrompt(card: CardView): string {
-  return card.description ? `Task: ${card.title}\n\n${card.description}` : `Task: ${card.title}`
+function buildPrompt({ title, description }: CardView, note: string): string {
+  return [`Task: ${title}`, description, note.trim()].filter(Boolean).join('\n\n')
 }

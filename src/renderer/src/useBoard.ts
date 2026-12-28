@@ -10,7 +10,7 @@ export interface BoardActions {
   removeList(listId: number): Promise<boolean>
   addCard(listId: number, title: string): Promise<boolean>
   move(cardId: number, listId: number, index: number): Promise<void>
-  start(cardId: number, agentId: string): Promise<void>
+  start(cardId: number, agentId: string, note: string): Promise<boolean>
   // Starts a session without a card on the board and opens it.
   startNew(input: SessionInput): Promise<boolean>
   select(cardId: number): Promise<void>
@@ -106,12 +106,9 @@ export function useBoard(): { state: BoardState; message: string; actions: Board
         await request(window.board.move(cardId, listId, index))
       }
     },
-    start: async (cardId, agentId) => {
-      // The agent should get what is written in the open card, not the version saved before.
-      if (await saveIfOpen(cardId)) {
-        await request(window.board.start(cardId, agentId))
-      }
-    },
+    // The agent should get what is written in the open card, not the version saved before.
+    start: async (cardId, agentId, note) =>
+      (await saveIfOpen(cardId)) && (await request(window.board.start(cardId, agentId, note))) !== null,
     startNew: async (input) => {
       const started = await request(window.board.startNew(input))
       if (started) {

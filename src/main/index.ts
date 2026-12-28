@@ -5,7 +5,7 @@ import { antigravityProvider } from './agents/antigravity'
 import { claudeProvider } from './agents/claude'
 import { type AgentOptions, loadAgentOptions } from './agents/options'
 import { AgentRunner } from './board/agentRunner'
-import { AppFolders, getProjects } from './board/appFolders'
+import { AppFolders } from './board/appFolders'
 import { BoardError } from './board/boardError'
 import { BoardService } from './board/boardService'
 import { BoardTools } from './board/boardTools'
@@ -58,6 +58,7 @@ async function start(): Promise<void> {
     // The notes and the settings may have been changed in another program.
     app.on('browser-window-focus', () => {
       board.publishLists()
+      board.publishProjects()
       board.publishSettings()
     })
     stopAgentsOnQuit(runner)
@@ -116,7 +117,7 @@ function registerApi(board: BoardService, options: AgentOptions, contexts: Proje
     agents: options.list.map(({ id, name, provider }) => ({
       id, name, provider: options.providers[provider].name, color: options.providers[provider].color
     })),
-    projects: getProjects(),
+    projects: board.getProjects(),
     listNames: contexts.getProjects(),
     cards: board.getCards(),
     settings: board.getSettings()
@@ -130,7 +131,7 @@ function registerApi(board: BoardService, options: AgentOptions, contexts: Proje
   handle('update', (cardId: number, input: CardInput) => board.update(cardId, input))
   handle('remove', (cardId: number) => board.remove(cardId))
   handle('move', (cardId: number, listId: number, index: number) => board.move(cardId, listId, index))
-  handle('start', (cardId: number, agentId: string) => board.start(cardId, agentId))
+  handle('start', (cardId: number, agentId: string, note: string) => board.start(cardId, agentId, note))
   handle('startNew', (input: SessionInput) => board.startNew(input))
   handle('reply', (cardId: number, text: string) => board.reply(cardId, text))
   handle('stop', (cardId: number) => board.stop(cardId))

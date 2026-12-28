@@ -53,14 +53,19 @@ interface FolderSelectProps {
 }
 
 function FolderSelect({ folder, projects, projectFolder, onChange }: FolderSelectProps) {
-  // A folder outside the projects folder is not in the list after a restart.
+  // A newly picked folder may not be saved on any card yet.
   const folders = folder && !projects.includes(folder) ? [...projects, folder] : projects
+  const label = (path: string) => {
+    const name = folderName(path)
+    return folders.some((x) => x !== path && folderName(x) === name) ? `${name} (${path})` : name
+  }
+
   return (
     <select value={folder ?? ''} title={folder ?? projectFolder ?? undefined} aria-label="Proje" onChange={(x) => onChange(x.target.value || null)}>
       <option value="" disabled={!projectFolder}>
         {projectFolder ? `${folderName(projectFolder)} (listenin projesi)` : 'Proje seç'}
       </option>
-      {folders.map((x) => <option key={x} value={x}>{folderName(x)}</option>)}
+      {folders.map((x) => <option key={x} value={x}>{label(x)}</option>)}
     </select>
   )
 }

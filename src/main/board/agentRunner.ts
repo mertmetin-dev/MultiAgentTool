@@ -1,6 +1,7 @@
-import { type ChildProcess, spawn } from 'node:child_process'
+import { type ChildProcess, execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { promisify } from 'node:util'
 import type { BoardEvent, CardView, StepView } from '../../shared/types'
 import type { AgentDefinition, AgentOptions, ProviderOptions } from '../agents/options'
 import type { AgentAccess, AgentProvider, AgentRequest, AgentStreamParser, AgentUpdate, StepUpdate } from '../agents/provider'
@@ -15,6 +16,7 @@ import type { Preface } from './projectContexts'
 
 const MAX_TEXT_LENGTH = 20_000
 const MAX_ERROR_LENGTH = 2_000
+const QUOTA_TIMEOUT = 30_000
 
 interface Run {
   folder: string
@@ -193,6 +195,22 @@ export class AgentRunner {
     } finally {
       run.completion.resolve()
     }
+
+    await this.updateQuota(providerName, provider)
+  }
+
+  // Only runs after an agent, never on a timer. The session is already closed, so a failure only leaves the old values.
+  private async updateQuota(providerName: string, { quota }: AgentProvider): Promise<void> {
+    if (!quota) {
+      return
+    }
+
+    try {
+      const windows = quota.parse(await readOutput(this.options.providers[providerName].command, quota.args, this.folders.data))
+      this.publish({ type: 'quota', provider: this.options.providers[providerName].name, windows })
+    } catch (error) {
+      console.warn(`Reading the quota of ${providerName} failed`, error)
+    }
   }
 
   private apply(session: SessionRow, steps: Map<string, StepView>, providerName: string, update: AgentUpdate): void {
@@ -282,6 +300,20 @@ async function startProcess(
     console.error(`Starting ${command} failed`, error)
     throw new BoardError('commandNotFound')
   }
+}
+
+async function readOutput(name: string, args: string[], folder: string): Promise<string> {
+  const command = await findCommand(name)
+  if (command === undefined) {
+    throw new BoardError('commandNotFound')
+  }
+
+  const call = promisify(execFile)(command, args, {
+    cwd: folder, env: { ...process.env, PATH: await getSearchPath() }, timeout: QUOTA_TIMEOUT, windowsHide: true
+  })
+  // With an open input, a tool that is signed out would wait for a code.
+  call.child.stdin?.end()
+  return (await call).stdout
 }
 
 // Only a step with a kind is new. Anything else belongs to a step that was left out.

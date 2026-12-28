@@ -1,7 +1,7 @@
 import { Bot, Settings, SquareKanban, SquarePen, X } from 'lucide-react'
 import { type ReactNode, useState } from 'react'
 import { AgentsPage, isActive } from './AgentsPage'
-import { BoardPage } from './BoardPage'
+import { BoardPage, type PendingStart } from './BoardPage'
 import { CardDetails } from './CardDetails'
 import { emptySession, NewSessionPage } from './NewSessionPage'
 import { SettingsPage } from './SettingsPage'
@@ -20,6 +20,8 @@ export function App() {
   const [replies, setReplies] = useState<Record<number, string>>({})
   // Kept here, so looking at another page does not lose what is written.
   const [newSession, setNewSession] = useState(emptySession)
+  const [pendingStart, setPendingStart] = useState<PendingStart | null>(null)
+  const [startNotes, setStartNotes] = useState<Record<number, string>>({})
   const [isStarting, setIsStarting] = useState(false)
   const selected = state.selection && state.cards[state.selection.cardId]
   const active = Object.values(state.cards).filter(isActive)
@@ -87,7 +89,16 @@ export function App() {
               onStart={() => void startSession()}
             />
           )}
-          {page === 'board' && <BoardPage state={state} actions={actions} />}
+          {page === 'board' && (
+            <BoardPage
+              state={state}
+              pending={pendingStart}
+              notes={startNotes}
+              onPendingChange={setPendingStart}
+              onNoteChange={(cardId, text) => setStartNotes((x) => ({ ...x, [cardId]: text }))}
+              actions={actions}
+            />
+          )}
           {page === 'settings' && <SettingsPage settings={state.settings} actions={actions} />}
           {page === 'agents' && <AgentsPage active={active} state={state} actions={actions} />}
 
