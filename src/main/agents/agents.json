@@ -52,7 +52,7 @@
         "--tools",
         "WebSearch,WebFetch,Agent",
         "--allowedTools",
-        "WebSearch,WebFetch,Agent,mcp__multiagenttool__add_card,mcp__multiagenttool__propose_decision"
+        "WebSearch,WebFetch,Agent,mcp__multiagenttool__add_card,mcp__multiagenttool__propose_decision,mcp__multiagenttool__propose_connection"
       ],
       "codeArgs": [
         "--permission-mode",
@@ -62,10 +62,28 @@
         "--tools",
         "Read,Edit,Write,Bash,Agent,WebSearch,WebFetch",
         "--allowedTools",
-        "Agent,WebSearch,WebFetch,Bash(dotnet build *),Bash(dotnet test *),Bash(npm test *),Bash(npm run build *),Bash(node --test *),mcp__multiagenttool__add_card,mcp__multiagenttool__propose_decision",
+        "Agent,WebSearch,WebFetch,Bash(dotnet build *),Bash(dotnet test *),Bash(npm test *),Bash(npm run build *),Bash(node --test *),mcp__multiagenttool__add_card,mcp__multiagenttool__propose_decision,mcp__multiagenttool__propose_connection",
         "--disallowedTools",
-        "Bash(git commit *),Bash(git push *),Bash(git -C *)"
-      ]
+        "Bash(git -C *)"
+      ],
+      "codeNote": "Rules of this session: nobody can answer permission prompts, so everything that is not open is refused. Work only inside the current folder. With Bash you may read files, run git status, git diff, git log and git show without -C, and run dotnet build, dotnet test, npm test, npm run build and node --test. Run commands one by one, without variables or command substitution.",
+      "codePermissions": {
+        "deleteFiles": {
+          "open": { "args": [], "note": "You may delete files with rm, but only files you made in this session." },
+          "blocked": { "args": ["--disallowedTools", "Bash(rm *),Bash(rmdir *)"], "note": "You can not delete files." }
+        },
+        "commit": {
+          "open": {
+            "args": ["--allowedTools", "Bash(git add *),Bash(git commit *)"],
+            "note": "You may commit your own changes with git add and git commit when the task asks for it."
+          },
+          "blocked": { "args": ["--disallowedTools", "Bash(git commit *)"], "note": "You can not commit." }
+        },
+        "push": {
+          "open": { "args": ["--allowedTools", "Bash(git push *)"], "note": "You may push with git push when the task asks for it. Never force it." },
+          "blocked": { "args": ["--disallowedTools", "Bash(git push *)"], "note": "You can not push." }
+        }
+      }
     },
     "antigravity": {
       "name": "Gemini",

@@ -19,6 +19,8 @@ const api: BoardApi = {
   stop: (cardId) => ipcRenderer.invoke('stop', cardId),
   decide: (decisionId, isApproved) => ipcRenderer.invoke('decide', decisionId, isApproved),
   pickFolder: () => ipcRenderer.invoke('pickFolder'),
+  setPermission: (name, isOpen) => ipcRenderer.invoke('setPermission', name, isOpen),
+  setTool: (server, tool, isOpen) => ipcRenderer.invoke('setTool', server, tool, isOpen),
   onEvent: (listener) => {
     const forward = (_: unknown, event: BoardEvent) => listener(event)
     ipcRenderer.on('event', forward)

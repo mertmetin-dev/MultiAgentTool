@@ -5,6 +5,7 @@ import { type AgentProvider, type AgentStreamParser, type AgentUpdate, TOOL_SERV
 
 // Runs the installed Antigravity CLI. The tool signs in on its own; this app never reads its login.
 export const antigravityProvider: AgentProvider = {
+  supportsServers: false,
   getArguments: (request, options) => [
     '-p', request.kind === 'code' && options.codeNote ? `${request.prompt}\n\n${options.codeNote}` : request.prompt,
     '--model', request.model, '--output-format', 'stream-json', '--disable-slash-commands',

@@ -1,10 +1,10 @@
 import { ArrowUp, X } from 'lucide-react'
 import { useState } from 'react'
-import type { CardView } from '../../shared/types'
+import type { CardView, ConnectionProposal } from '../../shared/types'
 import type { Selection } from './boardState'
 import { CodeSettings } from './CodeSettings'
 import { Steps } from './Steps'
-import { formatStart, formatTokens } from './texts'
+import { describeServer, formatStart, formatTokens, getVariables } from './texts'
 import type { BoardActions } from './useBoard'
 
 interface CardDetailsProps {
@@ -46,9 +46,12 @@ export function CardDetails({ card, selection, projects, projectFolder, reply, o
 
       <div className="detailsBody">
         {card.decisions.map((x) => (
-          <section key={x.id} className="decision" aria-label="Onay bekleyen karar">
-            <p className="muted">{`${x.project} hafızasına yazılsın mı?`}</p>
+          <section key={x.id} className="decision" aria-label={x.connection ? 'Onay bekleyen MCP bağlantısı' : 'Onay bekleyen karar'}>
+            <p className="muted">
+              {x.connection ? `${x.connection.name}, ${x.project} projesine bağlansın mı?` : `${x.project} hafızasına yazılsın mı?`}
+            </p>
             <p>{x.text}</p>
+            {x.connection && <Connection connection={x.connection} />}
             <div className="buttons">
               <button className="primary" onClick={() => void actions.decide(x.id, true)}>Onayla</button>
               <button className="plain" onClick={() => void actions.decide(x.id, false)}>Reddet</button>
@@ -114,6 +117,21 @@ export function CardDetails({ card, selection, projects, projectFolder, reply, o
         </div>
       )}
     </aside>
+  )
+}
+
+// Everything that will be saved, because approving lets agents run this command and use these tools.
+function Connection({ connection: { server, affects } }: { connection: ConnectionProposal }) {
+  const variables = getVariables(server)
+  return (
+    <>
+      <p className="muted">{server.url ? 'Bağlanılacak adres' : 'Bilgisayarında çalışacak komut'}</p>
+      <pre className="output">{describeServer(server)}</pre>
+      <p className="muted">Ajana açılacak araçlar</p>
+      <p>{server.allowedTools.join(', ')}</p>
+      {variables.length > 0 && <p className="muted">{`Okunacak ortam değişkenleri: ${variables.join(', ')}`}</p>}
+      {affects.length > 0 && <p className="error">{`Şu projelerin ayarı da değişir: ${affects.join(', ')}`}</p>}
+    </>
   )
 }
 

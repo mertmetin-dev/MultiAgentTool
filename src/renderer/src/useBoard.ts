@@ -1,5 +1,5 @@
 import { useEffect, useReducer, useRef, useState } from 'react'
-import type { CardInput, Result, SessionInput } from '../../shared/types'
+import type { CardInput, Permissions, Result, SessionInput } from '../../shared/types'
 import { type BoardState, boardReducer, emptyBoard, toInput } from './boardState'
 import { describeError } from './texts'
 
@@ -23,6 +23,8 @@ export interface BoardActions {
   decide(decisionId: number, isApproved: boolean): Promise<boolean>
   // Returns null when the user picks nothing.
   pickFolder(): Promise<string | null>
+  setPermission(name: keyof Permissions, isOpen: boolean): Promise<boolean>
+  setTool(server: string, tool: string, isOpen: boolean): Promise<boolean>
   clearMessage(): void
 }
 
@@ -137,6 +139,8 @@ export function useBoard(): { state: BoardState; message: string; actions: Board
 
       return folder ?? null
     },
+    setPermission: async (name, isOpen) => (await request(window.board.setPermission(name, isOpen))) !== null,
+    setTool: async (server, tool, isOpen) => (await request(window.board.setTool(server, tool, isOpen))) !== null,
     clearMessage: () => setMessage('')
   }
 

@@ -15,6 +15,16 @@ test('the first line gives the conversation id', () => {
     .toEqual([{ type: 'conversation', externalId: 'abc' }])
 })
 
+test('a server that can not be reached gives a failed step', () => {
+  expect(parser.parse(
+    '{"type":"system","subtype":"init","session_id":"abc","uuid":"u1","mcp_servers":[{"name":"Unity","status":"failed"},{"name":"Other","status":"connected"},{"name":"multiagenttool","status":"connected"}],"tools":["Read","mcp__Other__find","mcp__multiagenttool__add_card"]}'))
+    .toEqual([
+      { type: 'conversation', externalId: 'abc' },
+      { type: 'step', key: 'u1:Unity', kind: 'connection', state: 'failed', title: 'Unity', output: 'failed' },
+      { type: 'serverTools', server: 'Other', tools: ['find'] }
+    ])
+})
+
 test('steps of a sub-agent point to the call that started them', () => {
   const [call] = parser.parse(AGENT_CALL)
   const [inner] = parser.parse(
@@ -40,6 +50,13 @@ test('a tool error fails the step', () => {
   expect(parser.parse(
     '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":"denied"}]}}'))
     .toEqual([{ type: 'step', key: 'toolu_2', state: 'failed', output: 'denied' }])
+})
+
+test('a call without permission is denied, not failed', () => {
+  parser.parse('{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_3"}')
+  expect(parser.parse(
+    '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_3","is_error":true,"content":"refused"}]}}'))
+    .toEqual([{ type: 'step', key: 'toolu_3', state: 'denied', output: 'refused' }])
 })
 
 test('the result adds up the tokens of all models', () => {

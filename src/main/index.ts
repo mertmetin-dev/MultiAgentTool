@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
-import type { BoardApi, BoardEvent, BoardSnapshot, CardInput, Result, SessionInput } from '../shared/types'
+import type { BoardApi, BoardEvent, BoardSnapshot, CardInput, Permissions, Result, SessionInput } from '../shared/types'
 import { antigravityProvider } from './agents/antigravity'
 import { claudeProvider } from './agents/claude'
 import { type AgentOptions, loadAgentOptions } from './agents/options'
@@ -10,7 +10,9 @@ import { BoardError } from './board/boardError'
 import { BoardService } from './board/boardService'
 import { BoardTools } from './board/boardTools'
 import { getSearchPath } from './board/commandLocator'
+import { Connections } from './board/connections'
 import { Database } from './board/database'
+import { PermissionStore } from './board/permissions'
 import { ProjectContexts } from './board/projectContexts'
 
 const STOP_TIMEOUT = 5000
@@ -38,20 +40,26 @@ async function start(): Promise<void> {
     const folders = new AppFolders(app.getPath('userData'))
     const options = loadAgentOptions(folders.data)
     const db = new Database(folders.database)
+    const connections = new Connections(folders.connections, folders.knownTools)
     const tools = new BoardTools({
       getLists: () => board.getLists(),
       create: (listId, input) => board.create(listId, input),
-      proposeDecision: (cardId, listId, text) => board.proposeDecision(cardId, listId, text)
+      proposeDecision: (cardId, listId, text) => board.proposeDecision(cardId, listId, text),
+      getServers: () => connections.getServers(),
+      proposeConnection: (...proposal) => board.proposeConnection(...proposal)
     })
     const runner = new AgentRunner(
-      db, options, { claude: claudeProvider, antigravity: antigravityProvider }, folders, tools, publish)
+      db, options, { claude: claudeProvider, antigravity: antigravityProvider }, folders, tools, connections, publish)
     const contexts = new ProjectContexts(options)
-    const board = new BoardService(db, runner, options, contexts, publish)
+    const board = new BoardService(db, runner, options, contexts, connections, new PermissionStore(folders.permissions), publish)
 
     await tools.open()
     registerApi(board, options, contexts)
-    // The notes may have been changed in another program.
-    app.on('browser-window-focus', () => board.publishLists())
+    // The notes and the settings may have been changed in another program.
+    app.on('browser-window-focus', () => {
+      board.publishLists()
+      board.publishSettings()
+    })
     stopAgentsOnQuit(runner)
   } catch (error) {
     dialog.showErrorBox('MultiAgentTool', error instanceof Error ? error.message : String(error))
@@ -110,7 +118,8 @@ function registerApi(board: BoardService, options: AgentOptions, contexts: Proje
     })),
     projects: getProjects(),
     listNames: contexts.getProjects(),
-    cards: board.getCards()
+    cards: board.getCards(),
+    settings: board.getSettings()
   }))
   handle('getSessions', (cardId: number) => board.getSessions(cardId))
   handle('addList', (name: string) => board.addList(name))
@@ -126,6 +135,8 @@ function registerApi(board: BoardService, options: AgentOptions, contexts: Proje
   handle('reply', (cardId: number, text: string) => board.reply(cardId, text))
   handle('stop', (cardId: number) => board.stop(cardId))
   handle('decide', (decisionId: number, isApproved: boolean) => board.decide(decisionId, isApproved))
+  handle('setPermission', (name: keyof Permissions, isOpen: boolean) => board.setPermission(name, isOpen))
+  handle('setTool', (server: string, tool: string, isOpen: boolean) => board.setTool(server, tool, isOpen))
   handle('pickFolder', async () => {
     const result = await dialog.showOpenDialog(window!, { properties: ['openDirectory', 'createDirectory'] })
     return result.filePaths[0] ?? null

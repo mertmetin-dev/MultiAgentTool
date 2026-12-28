@@ -1,16 +1,17 @@
-import { Bot, SquareKanban, SquarePen, X } from 'lucide-react'
+import { Bot, Settings, SquareKanban, SquarePen, X } from 'lucide-react'
 import { type ReactNode, useState } from 'react'
 import { AgentsPage, isActive } from './AgentsPage'
 import { BoardPage } from './BoardPage'
 import { CardDetails } from './CardDetails'
 import { emptySession, NewSessionPage } from './NewSessionPage'
+import { SettingsPage } from './SettingsPage'
 import { useBoard } from './useBoard'
 
 const HIGH_QUOTA = 80
 
-type Page = 'new' | 'board' | 'agents'
+type Page = 'new' | 'board' | 'agents' | 'settings'
 
-const PAGE_TITLES: Record<Page, string> = { new: 'Yeni session', board: 'Yapılacaklar', agents: 'Ajanlar' }
+const PAGE_TITLES: Record<Page, string> = { new: 'Yeni session', board: 'Yapılacaklar', agents: 'Ajanlar', settings: 'Ayarlar' }
 
 export function App() {
   const { state, message, actions } = useBoard()
@@ -50,6 +51,7 @@ export function App() {
         {renderMenuItem('new', <SquarePen size={17} />)}
         {renderMenuItem('board', <SquareKanban size={17} />)}
         {renderMenuItem('agents', <Bot size={17} />, active.length)}
+        {renderMenuItem('settings', <Settings size={17} />)}
       </nav>
 
       <div className="content">
@@ -86,6 +88,7 @@ export function App() {
             />
           )}
           {page === 'board' && <BoardPage state={state} actions={actions} />}
+          {page === 'settings' && <SettingsPage settings={state.settings} actions={actions} />}
           {page === 'agents' && <AgentsPage active={active} state={state} actions={actions} />}
 
           {state.selection && selected && (

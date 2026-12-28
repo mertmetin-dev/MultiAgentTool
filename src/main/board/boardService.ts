@@ -1,9 +1,13 @@
-import type { BoardEvent, BoardList, CardInput, CardView, SessionHistory, SessionInput } from '../../shared/types'
+import type { BoardEvent, BoardList, CardInput, CardView, McpServer, Permissions, SessionHistory, SessionInput, Settings } from '../../shared/types'
 import type { AgentDefinition, AgentOptions } from '../agents/options'
+import type { AgentAccess } from '../agents/provider'
 import type { AgentRunner } from './agentRunner'
 import { resolveProject } from './appFolders'
 import { BoardError } from './boardError'
+import type { ConnectionAnswer } from './boardTools'
+import { type Connections, isSame } from './connections'
 import type { Database, DecisionRow } from './database'
+import type { PermissionStore } from './permissions'
 import type { Preface, ProjectContexts } from './projectContexts'
 
 const MAX_TITLE_LENGTH = 80
@@ -14,6 +18,8 @@ export class BoardService {
     private readonly runner: AgentRunner,
     private readonly options: AgentOptions,
     private readonly contexts: ProjectContexts,
+    private readonly connections: Connections,
+    private readonly permissions: PermissionStore,
     private readonly publish: (event: BoardEvent) => void
   ) {
     db.closeInterrupted()
@@ -101,7 +107,7 @@ export class BoardService {
     // Read again for every start, so the agent gets the notes as they are now.
     const list = this.db.getLists().find((x) => x.id === card.listId)
     const notes = this.contexts.read(list?.name ?? null, agent.provider)
-    await this.runner.start(this.withFolder(card), agent, buildPrompt(card), null, notes)
+    await this.runner.start(this.withFolder(card), agent, buildPrompt(card), null, notes, this.getAccess(card))
   }
 
   // Starts a session without a card on the board. Only called when the user asks for it.
@@ -111,7 +117,7 @@ export class BoardService {
     const card = this.publishCard(this.db.addCard(null, checkInput({ title, description: '', kind, folder })))
 
     try {
-      await this.runner.start(card, agent, prompt.trim(), null, this.contexts.read(null, agent.provider))
+      await this.runner.start(card, agent, prompt.trim(), null, this.contexts.read(null, agent.provider), this.getAccess(card))
       return card.id
     } catch (error) {
       this.remove(card.id)
@@ -138,7 +144,7 @@ export class BoardService {
     }
 
     const answers = this.db.getUnreportedDecisions(session.id)
-    await this.runner.start(this.withFolder(card), agent, text.trim(), session, describeAnswers(answers))
+    await this.runner.start(this.withFolder(card), agent, text.trim(), session, describeAnswers(answers), this.getAccess(card))
     this.db.markReported(answers)
   }
 
@@ -150,12 +156,34 @@ export class BoardService {
       return false
     }
 
-    if (!this.db.getWaitingDecisions(cardId).some((x) => x.text === text)) {
-      this.db.addDecision(session.id, list.name, text)
+    if (!this.db.getWaitingDecisions(cardId).some((x) => !x.connection && x.text === text)) {
+      this.db.addDecision(session.id, list.name, text, null)
       this.publishDecisions(cardId)
     }
 
     return true
+  }
+
+  // Keeps the settings of an MCP server until the user answers.
+  proposeConnection(cardId: number, listId: number | null, name: string, server: McpServer, reason: string): ConnectionAnswer {
+    const list = this.db.getLists().find((x) => x.id === listId)
+    const session = this.db.getLatestSession(cardId)
+    if (!list || !session) {
+      return 'noProject'
+    }
+
+    const connected = this.connections.read(list.name)
+    if (Object.hasOwn(connected, name) && isSame(connected[name], server)) {
+      return 'connected'
+    }
+
+    const affects = this.connections.getAffected(list.name, name, server)
+    if (!this.db.getWaitingDecisions(cardId).some((x) => x.connection?.name === name && isSame(x.connection.server, server))) {
+      this.db.addDecision(session.id, list.name, reason, { name, server, affects })
+      this.publishDecisions(cardId)
+    }
+
+    return 'proposed'
   }
 
   // Only called when the user answers a proposal. Starts nothing.
@@ -165,12 +193,30 @@ export class BoardService {
       return
     }
 
-    if (isApproved) {
+    if (isApproved && decision.connection) {
+      this.connections.add(decision.project, decision.connection.name, decision.connection.server)
+      this.publishSettings()
+    } else if (isApproved) {
       this.contexts.addDecision(decision.project, decision.agentName, decision.text)
     }
 
     this.db.setDecisionState(id, isApproved ? 'approved' : 'rejected')
     this.publishDecisions(decision.cardId)
+  }
+
+  getSettings(): Settings {
+    return { permissions: this.permissions.read(), servers: this.connections.describe() }
+  }
+
+  // Only called when the user changes the settings.
+  setPermission(name: keyof Permissions, isOpen: boolean): void {
+    this.permissions.set(name, isOpen)
+    this.publishSettings()
+  }
+
+  setTool(server: string, tool: string, isOpen: boolean): void {
+    this.connections.setTool(server, tool, isOpen)
+    this.publishSettings()
   }
 
   stop(id: number): Promise<void> {
@@ -185,6 +231,12 @@ export class BoardService {
 
   private withFolder(card: CardView): CardView {
     return { ...card, folder: card.folder ?? this.getProjectFolder(card.listId) }
+  }
+
+  // General cards only search the web, so they get no servers.
+  private getAccess({ kind, listId }: CardView): AgentAccess {
+    const list = this.db.getLists().find((x) => x.id === listId)
+    return { servers: list && kind === 'code' ? this.connections.read(list.name) : {}, permissions: this.permissions.read() }
   }
 
   private getProjectFolder(listId: number | null): string | null {
@@ -209,6 +261,10 @@ export class BoardService {
 
   publishLists(): void {
     this.publish({ type: 'lists', lists: this.getLists() })
+  }
+
+  publishSettings(): void {
+    this.publish({ type: 'settings', settings: this.getSettings() })
   }
 
   private publishDecisions(cardId: number): void {
@@ -248,8 +304,12 @@ function checkInput(input: CardInput, projectFolder: string | null = null): Card
 function describeAnswers(decisions: DecisionRow[]): Preface | null {
   return decisions.length === 0 ? null : {
     source: '',
-    text: `The user answered your proposals:\n${decisions.map((x) => `- ${x.state}: ${x.text}`).join('\n')}`
+    text: `The user answered your proposals:\n${decisions.map((x) => `- ${x.state}: ${describeProposal(x)}`).join('\n')}`
   }
+}
+
+function describeProposal({ text, connection }: DecisionRow): string {
+  return connection ? `connection to the MCP server ${connection.name}` : text
 }
 
 function buildPrompt(card: CardView): string {

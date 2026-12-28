@@ -2,8 +2,10 @@
 
 export type CardKind = 'general' | 'code'
 export type SessionState = 'running' | 'finished' | 'failed' | 'stopped'
-export type StepKind = 'user' | 'text' | 'thinking' | 'tool' | 'agent'
-export type StepState = 'running' | 'done' | 'failed'
+// A connection step says that an MCP server can not be reached.
+export type StepKind = 'user' | 'text' | 'thinking' | 'tool' | 'agent' | 'connection'
+// A denied step was never carried out, because the agent has no permission for it.
+export type StepState = 'running' | 'done' | 'failed' | 'denied'
 
 export interface CardInput {
   title: string
@@ -21,12 +23,56 @@ export interface SessionInput {
   folder: string | null
 }
 
-// Something an agent wants to have remembered. It is written to the notes only when the user approves it.
+// How to reach an MCP server, and which of its tools agents may use. It has either a command or a url.
+// Texts can name environment variables as ${NAME}, so secrets stay out of the settings.
+export interface McpServer {
+  command?: string
+  args?: string[]
+  env?: Record<string, string>
+  url?: string
+  headers?: Record<string, string>
+  allowedTools: string[]
+}
+
+// What agents may do on code cards besides changing files. True when the user opened it.
+export interface Permissions {
+  deleteFiles: boolean
+  commit: boolean
+  push: boolean
+}
+
+export interface ServerSettings {
+  name: string
+  // Projects that use the server.
+  projects: string[]
+  tools: { name: string; isOpen: boolean }[]
+  // False until an agent reached the server and reported all of its tools.
+  isComplete: boolean
+}
+
+export interface Settings {
+  permissions: Permissions
+  // Null when the file with the servers can not be read.
+  servers: ServerSettings[] | null
+}
+
+// Settings an agent proposes for its project.
+export interface ConnectionProposal {
+  name: string
+  server: McpServer
+  // Other projects that use the server and would get the new settings too.
+  affects: string[]
+}
+
+// Something an agent wants to have saved. That only happens when the user approves it.
 export interface Decision {
   id: number
-  // Name of the list, and so of the project, whose notes get it.
+  // Name of the list, and so of the project, it is for.
   project: string
+  // The decision for the notes, or the reason for the connection.
   text: string
+  // Null when the decision is for the notes.
+  connection: ConnectionProposal | null
 }
 
 export interface CardView extends CardInput {
@@ -111,6 +157,7 @@ export interface BoardSnapshot {
   // Projects with notes, as names for new lists.
   listNames: string[]
   cards: CardView[]
+  settings: Settings
 }
 
 export type BoardEvent =
@@ -120,6 +167,7 @@ export type BoardEvent =
   | { type: 'cardDeleted'; cardId: number }
   // All decisions of the card that still wait for an answer.
   | { type: 'decisions'; cardId: number; decisions: Decision[] }
+  | { type: 'settings'; settings: Partial<Settings> }
   | { type: 'session'; session: SessionView }
   | { type: 'step'; step: StepView }
   // The provider is the name to show.
@@ -134,6 +182,7 @@ export type BoardErrorCode =
   | 'unknownAgent'
   | 'contextTooLarge'
   | 'noProject'
+  | 'invalidConnections'
   | 'cardRunning'
   | 'cardNotRunning'
   | 'tooManyRunning'
@@ -162,8 +211,11 @@ export interface BoardApi {
   startNew(input: SessionInput): Promise<Result<number>>
   reply(cardId: number, text: string): Promise<Result<void>>
   stop(cardId: number): Promise<Result<void>>
-  // Approving writes the decision to the notes of its project. No agent starts.
+  // Approving writes the decision to the notes of its project, or saves the connection. No agent starts.
   decide(decisionId: number, isApproved: boolean): Promise<Result<void>>
   pickFolder(): Promise<Result<string | null>>
+  // Running agents keep the permissions they were started with.
+  setPermission(name: keyof Permissions, isOpen: boolean): Promise<Result<void>>
+  setTool(server: string, tool: string, isOpen: boolean): Promise<Result<void>>
   onEvent(listener: (event: BoardEvent) => void): () => void
 }

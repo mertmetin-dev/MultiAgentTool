@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import type { Permissions } from '../../shared/types'
 import defaults from './agents.json'
 
 export interface AgentDefinition {
@@ -7,6 +8,12 @@ export interface AgentDefinition {
   name: string
   provider: string
   model: string
+}
+
+interface PermissionRule {
+  args: string[]
+  // Added to codeNote.
+  note: string
 }
 
 export interface ProviderOptions {
@@ -20,6 +27,8 @@ export interface ProviderOptions {
   codeArgs: string[]
   // Added to the prompt of code cards, for limits the tool does not explain to the agent itself.
   codeNote?: string
+  // How to open and block what the user can choose in the settings. Without it, codeArgs has to block everything.
+  codePermissions?: Record<keyof Permissions, { open: PermissionRule; blocked: PermissionRule }>
 }
 
 export interface AgentOptions {

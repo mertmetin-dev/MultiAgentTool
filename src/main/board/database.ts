@@ -1,7 +1,7 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
-import type { CardInput, CardView, Decision, SessionHistory, SessionState, SessionView, StepView } from '../../shared/types'
+import type { CardInput, CardView, ConnectionProposal, Decision, SessionHistory, SessionState, SessionView, StepView } from '../../shared/types'
 
-const SCHEMA_VERSION = 5
+const SCHEMA_VERSION = 6
 
 const CARD_COLUMNS = `(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -28,6 +28,9 @@ const DECISIONS = `
   ) STRICT;
   CREATE INDEX decisionsBySession ON decisions (sessionId);
 `
+
+// Settings of an MCP server as JSON. Null when the decision is for the notes.
+const UPGRADE_FROM_5 = 'ALTER TABLE decisions ADD COLUMN connection TEXT;'
 
 const SCHEMA = `
   CREATE TABLE lists (
@@ -70,6 +73,7 @@ const SCHEMA = `
     UNIQUE (sessionId, key)
   ) STRICT;
   ${DECISIONS}
+  ${UPGRADE_FROM_5}
 `
 
 // Version 1 required a list for every card. SQLite can only change that by copying the table.
@@ -94,7 +98,7 @@ const UPGRADE_FROM_3 = `
 `
 
 // The step at index 0 upgrades version 1, and so on.
-const UPGRADES = [UPGRADE_FROM_1, UPGRADE_FROM_2, UPGRADE_FROM_3, DECISIONS]
+const UPGRADES = [UPGRADE_FROM_1, UPGRADE_FROM_2, UPGRADE_FROM_3, DECISIONS, UPGRADE_FROM_5]
 
 export interface SessionRow extends Omit<SessionView, 'canContinue'> {
   externalId: string | null
@@ -107,6 +111,9 @@ export interface DecisionRow extends Decision {
   sessionId: number
   state: 'waiting' | 'approved' | 'rejected'
 }
+
+// The connection is still text.
+type Stored<T extends Decision> = Omit<T, 'connection'> & { connection: string | null }
 
 export interface ListRow {
   id: number
@@ -251,15 +258,15 @@ export class Database {
       step.sessionId, step.key, step.parentKey, step.kind, step.state, step.title, step.body, step.output, now())
   }
 
-  addDecision(sessionId: number, project: string, text: string): void {
+  addDecision(sessionId: number, project: string, text: string, connection: ConnectionProposal | null): void {
     const state: DecisionRow['state'] = 'waiting'
-    this.run('INSERT INTO decisions (sessionId, project, text, state, createdAt) VALUES (?, ?, ?, ?, ?)',
-      sessionId, project, text, state, now())
+    this.run('INSERT INTO decisions (sessionId, project, text, connection, state, createdAt) VALUES (?, ?, ?, ?, ?, ?)',
+      sessionId, project, text, connection && JSON.stringify(connection), state, now())
   }
 
   findDecision(id: number): (DecisionRow & { cardId: number; agentName: string }) | undefined {
-    return this.all<DecisionRow & { cardId: number; agentName: string }>(
-      `SELECT decisions.id, sessionId, project, text, decisions.state, cardId, agentName
+    return this.getDecisions<DecisionRow & { cardId: number; agentName: string }>(
+      `SELECT decisions.id, sessionId, project, text, connection, decisions.state, cardId, agentName
        FROM decisions JOIN sessions ON sessions.id = sessionId WHERE decisions.id = ?`, id)[0]
   }
 
@@ -268,15 +275,15 @@ export class Database {
   }
 
   getWaitingDecisions(cardId: number): Decision[] {
-    return this.all<Decision>(
-      `SELECT decisions.id, project, text FROM decisions JOIN sessions ON sessions.id = sessionId
+    return this.getDecisions<Decision>(
+      `SELECT decisions.id, project, text, connection FROM decisions JOIN sessions ON sessions.id = sessionId
        WHERE cardId = ? AND decisions.state = 'waiting' ORDER BY decisions.id`, cardId)
   }
 
   // Answers of the user that the agent of the session does not know yet.
   getUnreportedDecisions(sessionId: number): DecisionRow[] {
-    return this.all<DecisionRow>(
-      `SELECT id, sessionId, project, text, state FROM decisions
+    return this.getDecisions<DecisionRow>(
+      `SELECT id, sessionId, project, text, connection, state FROM decisions
        WHERE sessionId = ? AND state <> 'waiting' AND isReported = 0 ORDER BY id`, sessionId)
   }
 
@@ -294,6 +301,10 @@ export class Database {
   private toCardView(card: CardRow): CardView {
     const session = this.getLatestSession(card.id)
     return { ...card, session: session ? toSessionView(session) : null, decisions: this.getWaitingDecisions(card.id) }
+  }
+
+  private getDecisions<T extends Decision>(sql: string, id: number): T[] {
+    return this.all<Stored<T>>(sql, id).map((x) => ({ ...x, connection: x.connection && JSON.parse(x.connection) }) as T)
   }
 
   private all<T>(sql: string, ...values: SQLInputValue[]): T[] {

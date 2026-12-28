@@ -1,5 +1,5 @@
 import {
-  BookOpen, Circle, CornerDownRight, FileText, Globe, type LucideIcon, Pencil, Search, Sparkles, SquareKanban, SquareTerminal
+  BookOpen, Circle, CornerDownRight, FileText, Globe, type LucideIcon, Pencil, Plug, Search, Sparkles, SquareKanban, SquareTerminal
 } from 'lucide-react'
 import { memo, useState } from 'react'
 import Markdown from 'react-markdown'
@@ -11,6 +11,7 @@ import { describeStep } from './texts'
 const TOOL_ICONS: [string[], LucideIcon][] = [
   [['add_card'], SquareKanban],
   [['propose_decision'], BookOpen],
+  [['propose_connection'], Plug],
   [['search', 'grep'], Search],
   [['url', 'webfetch'], Globe],
   [['bash', 'command'], SquareTerminal],
@@ -55,6 +56,7 @@ function FoldableStep({ step, steps }: { step: StepView; steps: Map<string | nul
         <span className="ellipsis">{describeStep(step)}</span>
         {step.state === 'running' && <span className="pulse" />}
         {step.state === 'failed' && <span className="status failed">başarısız</span>}
+        {step.state === 'denied' && <span className="status">izin yok</span>}
       </button>
       {isExpanded && (
         <div className="nested">
@@ -69,7 +71,7 @@ function FoldableStep({ step, steps }: { step: StepView; steps: Map<string | nul
 
 function findIcon({ kind, title }: StepView): LucideIcon {
   if (kind !== 'tool') {
-    return kind === 'agent' ? CornerDownRight : Sparkles
+    return kind === 'agent' ? CornerDownRight : kind === 'connection' ? Plug : Sparkles
   }
 
   const name = title.toLowerCase()

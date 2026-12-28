@@ -7,10 +7,18 @@ const PROJECTS = join(homedir(), 'Projects')
 export class AppFolders {
   readonly data: string
   readonly database: string
+  // MCP servers of the projects.
+  readonly connections: string
+  // All tools of those servers, as agents reported them.
+  readonly knownTools: string
+  readonly permissions: string
 
   constructor(data: string) {
     this.data = data
     this.database = join(data, 'board.db')
+    this.connections = join(data, 'mcp.json')
+    this.knownTools = join(data, 'mcp-tools.json')
+    this.permissions = join(data, 'permissions.json')
     mkdirSync(data, { recursive: true })
   }
 

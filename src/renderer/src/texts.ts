@@ -1,4 +1,4 @@
-import type { BoardErrorCode, Result, SessionView, StepView } from '../../shared/types'
+import type { BoardErrorCode, McpServer, Result, SessionView, StepView } from '../../shared/types'
 
 const ERRORS: Record<BoardErrorCode, string> = {
   invalidCard: 'Başlık ya da mesaj boş olamaz.',
@@ -9,6 +9,7 @@ const ERRORS: Record<BoardErrorCode, string> = {
   unknownAgent: 'Bu ajan artık ayarlarda yok.',
   contextTooLarge: 'Projenin notları çok büyük (en fazla 400 bin karakter).',
   noProject: 'Projenin klasörü bulunamadı, karar kaydedilmedi.',
+  invalidConnections: 'MCP ayarları okunamadı. Veri klasöründeki mcp.json dosyasını kontrol et.',
   cardRunning: 'Ajan bu kartta çalışıyor. Önce durdur ya da bitmesini bekle.',
   cardNotRunning: 'Bu kartta çalışan bir ajan yok.',
   tooManyRunning: 'Aynı anda çalışabilecek ajan sayısına ulaşıldı. Birinin bitmesini bekle.',
@@ -48,6 +49,8 @@ export function describeStep({ kind, title, body }: StepView): string {
       return 'Düşünüyor'
     case 'agent':
       return `Alt agent: ${title}`
+    case 'connection':
+      return `MCP sunucusuna bağlanılamadı: ${title}`
     case 'tool':
       if (title.endsWith('add_card')) {
         // The order of the arguments differs per agent.
@@ -58,10 +61,25 @@ export function describeStep({ kind, title, body }: StepView): string {
         return `Karar öneriyor · ${firstLine.replace(/^decision: /, '')}`
       }
 
+      if (title.endsWith('propose_connection')) {
+        return `MCP bağlantısı öneriyor · ${body.match(/^name: (.*)/m)?.[1] ?? firstLine}`
+      }
+
       return firstLine ? `${title} · ${firstLine}` : title
     default:
       return firstLine
   }
+}
+
+// The command as it will run, or the address.
+export function describeServer({ command, args = [], url }: McpServer): string {
+  return url ?? [command ?? '', ...args].map((x) => (/^[^\s"]+$/.test(x) ? x : JSON.stringify(x))).join(' ')
+}
+
+// Every environment variable the settings read.
+export function getVariables({ command, args = [], env = {}, url, headers = {} }: McpServer): string[] {
+  const texts = [command ?? '', url ?? '', ...args, ...Object.values(env), ...Object.values(headers)]
+  return [...new Set(texts.flatMap((x) => [...x.matchAll(/\$\{([^}]+)\}/g)].map((y) => y[1])))]
 }
 
 export function formatTokens({ inputTokens, outputTokens }: SessionView): string {

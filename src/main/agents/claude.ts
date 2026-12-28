@@ -1,31 +1,39 @@
+import type { McpServer, Permissions } from '../../shared/types'
 import { get, getList, getNumber, getText, isObject, toReadableText } from './json'
-import { type AgentProvider, type AgentStreamParser, type AgentUpdate, TOOL_SERVER } from './provider'
+import type { ProviderOptions } from './options'
+import { type AgentProvider, type AgentRequest, type AgentStreamParser, type AgentUpdate, TOOL_SERVER } from './provider'
 
 const AGENT_TOOLS = ['Agent', 'Task']
 const TOKEN_VARIABLE = 'MULTIAGENTTOOL_TOKEN'
+const UNREACHABLE = ['failed', 'needs-auth']
 
 // Runs the installed Claude Code command. The tool signs in on its own; this app never reads its login.
 export const claudeProvider: AgentProvider = {
+  supportsServers: true,
   getArguments: (request, options) => [
     '-p', '--model', request.model, '--output-format', 'stream-json', '--verbose',
     '--forward-subagent-text', '--strict-mcp-config',
     // The token stays out of the arguments, because other programs can read those.
     '--mcp-config', JSON.stringify({
       mcpServers: {
+        ...Object.fromEntries(Object.entries(request.servers).map(([name, server]) => [name, toConfig(server)])),
         [TOOL_SERVER]: { type: 'http', url: request.tools.url, headers: { Authorization: `Bearer \${${TOKEN_VARIABLE}}` } }
       }
     }),
     ...(request.kind === 'code' ? options.codeArgs : options.generalArgs),
+    ...getPermissionRules(request, options).flatMap((x) => x.args),
+    ...getServerPermissions(request.servers),
     ...(request.externalId === null ? [] : ['--resume', request.externalId])
   ],
   getEnvironment: (request) => ({ [TOKEN_VARIABLE]: request.tools.token }),
-  getInput: (request) => request.prompt,
+  getInput: (request, options) => [request.prompt, ...getRules(request, options)].join('\n\n'),
   createParser: () => new ClaudeStreamParser()
 }
 
 export class ClaudeStreamParser implements AgentStreamParser {
   // Sub-agents that keep running after their tool call has returned.
   private readonly backgroundAgents = new Set<string>()
+  private readonly deniedCalls = new Set<string>()
 
   parse(line: string): AgentUpdate[] {
     const root: unknown = JSON.parse(line)
@@ -51,7 +59,14 @@ export class ClaudeStreamParser implements AgentStreamParser {
 
     switch (getText(root, 'subtype')) {
       case 'init':
-        return sessionId === undefined ? [] : [{ type: 'conversation', externalId: sessionId }]
+        return sessionId === undefined ? [] : [{ type: 'conversation', externalId: sessionId }, ...parseServers(root), ...parseServerTools(root)]
+
+      // Comes before the result of the call, which looks like any other error.
+      case 'permission_denied':
+        if (toolUseId !== undefined) {
+          this.deniedCalls.add(toolUseId)
+        }
+        return []
 
       case 'task_started':
         if (toolUseId !== undefined && get(root, 'is_backgrounded') === true) {
@@ -82,11 +97,58 @@ export class ClaudeStreamParser implements AgentStreamParser {
         : [{
             type: 'step',
             key: id,
-            state: get(block, 'is_error') === true ? 'failed' : 'done',
+            state: this.deniedCalls.has(id) ? 'denied' : get(block, 'is_error') === true ? 'failed' : 'done',
             output: readContent(get(block, 'content'))
           }]
     })
   }
+}
+
+function toConfig({ allowedTools: _, ...server }: McpServer): object {
+  return { type: server.url ? 'http' : 'stdio', ...server }
+}
+
+// Tells the agent what it may do, so it does not lose time with calls that are refused.
+// Sent with every message, because the servers can change between two messages.
+function getRules(request: AgentRequest, options: ProviderOptions): string[] {
+  const notes = getPermissionRules(request, options).map((x) => x.note)
+  return request.kind === 'code' && options.codeNote
+    ? [[options.codeNote, ...notes, ...Object.entries(request.servers).map(([name, { allowedTools }]) =>
+        `Of the MCP server ${name}, only these tools are open: ${allowedTools.join(', ') || 'none'}.`)].join(' ')]
+    : []
+}
+
+function getPermissionRules({ kind, permissions }: AgentRequest, { codePermissions }: ProviderOptions) {
+  return kind === 'code' && codePermissions
+    ? Object.entries(codePermissions).map(([name, rules]) => (permissions[name as keyof Permissions] ? rules.open : rules.blocked))
+    : []
+}
+
+// Adds to the tools allowed in agents.json. Every other tool of the servers is refused.
+function getServerPermissions(servers: Record<string, McpServer>): string[] {
+  const tools = Object.entries(servers).flatMap(([name, { allowedTools }]) => allowedTools.map((x) => `mcp__${name}__${x}`))
+  return tools.length === 0 ? [] : ['--allowedTools', tools.join(',')]
+}
+
+// The agent goes on without a server it can not reach, so the user has to see that.
+function parseServers(root: unknown): AgentUpdate[] {
+  return getList(root, 'mcp_servers')
+    .filter((x) => UNREACHABLE.includes(getText(x, 'status') ?? ''))
+    .map((x): AgentUpdate => ({
+      type: 'step', key: `${getText(root, 'uuid')}:${getText(x, 'name')}`, kind: 'connection', state: 'failed',
+      title: getText(x, 'name') ?? '', output: getText(x, 'status')
+    }))
+}
+
+function parseServerTools(root: unknown): AgentUpdate[] {
+  const tools = getList(root, 'tools').map(String)
+  return getList(root, 'mcp_servers')
+    .filter((x) => getText(x, 'status') === 'connected' && getText(x, 'name') !== TOOL_SERVER)
+    .map((x) => getText(x, 'name') ?? '')
+    .map((server): AgentUpdate => {
+      const prefix = `mcp__${server}__`
+      return { type: 'serverTools', server, tools: tools.filter((x) => x.startsWith(prefix)).map((x) => x.slice(prefix.length)) }
+    })
 }
 
 function parseAssistant(root: unknown): AgentUpdate[] {

@@ -26,7 +26,7 @@ export function CodeSettings({ kind, folder, projects, projectFolder, isDisabled
       <label className="switchRow">
         <span>
           <strong>Kod işi</strong>
-          <span className="muted">Ajan seçtiğin klasörde dosya değiştirebilir, commit atamaz.</span>
+          <span className="muted">Ajan seçtiğin klasörde dosya değiştirebilir. Diğer izinler Ayarlar sayfasında.</span>
         </span>
         <input
           type="checkbox"

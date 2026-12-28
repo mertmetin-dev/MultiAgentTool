@@ -3,11 +3,12 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import type { BoardEvent, CardView, StepView } from '../../shared/types'
 import type { AgentDefinition, AgentOptions, ProviderOptions } from '../agents/options'
-import type { AgentProvider, AgentRequest, AgentStreamParser, AgentUpdate, StepUpdate } from '../agents/provider'
+import type { AgentAccess, AgentProvider, AgentRequest, AgentStreamParser, AgentUpdate, StepUpdate } from '../agents/provider'
 import { type AppFolders, isSameOrInside, resolveProject } from './appFolders'
 import { BoardError } from './boardError'
 import type { BoardTools, ToolAccess } from './boardTools'
 import { findCommand, getSearchPath } from './commandLocator'
+import type { Connections } from './connections'
 import { type Database, type SessionRow, toSessionView } from './database'
 import { killTree, readLines, readText } from './processes'
 import type { Preface } from './projectContexts'
@@ -33,6 +34,7 @@ export class AgentRunner {
     private readonly providers: Record<string, AgentProvider>,
     private readonly folders: AppFolders,
     private readonly tools: BoardTools,
+    private readonly connections: Connections,
     private readonly publish: (event: BoardEvent) => void
   ) {}
 
@@ -46,7 +48,8 @@ export class AgentRunner {
 
   // Sends the prompt to the agent. Continues the given session, or starts a new one when it is null.
   async start(
-    card: CardView, agent: AgentDefinition, prompt: string, previous: SessionRow | null, preface: Preface | null = null
+    card: CardView, agent: AgentDefinition, prompt: string, previous: SessionRow | null, preface: Preface | null,
+    access: AgentAccess
   ): Promise<void> {
     // A conversation can only be continued in the folder it started in.
     const folder = card.kind === 'code' ? resolveProject(previous?.folder ?? card.folder) : this.folders.createWorkspace(card.id)
@@ -55,10 +58,11 @@ export class AgentRunner {
     }
 
     const provider = this.providers[agent.provider]
-    const run = this.reserve(card, folder)
+    const run = this.reserve(card, folder, provider.supportsServers)
     const request: AgentRequest = {
       model: agent.model, kind: card.kind, prompt: preface ? `${preface.text}\n\n${prompt}` : prompt, externalId: previous?.externalId ?? null,
-      tools: run.tools, setupFolder: this.folders.getSetupFolder(card.id)
+      tools: run.tools, setupFolder: this.folders.getSetupFolder(card.id),
+      permissions: access.permissions, servers: provider.supportsServers ? access.servers : {}
     }
 
     try {
@@ -103,7 +107,7 @@ export class AgentRunner {
     await run.completion.promise
   }
 
-  private reserve({ id: cardId, listId }: CardView, folder: string): Run {
+  private reserve({ id: cardId, listId }: CardView, folder: string, canConnect: boolean): Run {
     if (this.runs.has(cardId)) {
       throw new BoardError('cardRunning')
     }
@@ -117,7 +121,8 @@ export class AgentRunner {
       throw new BoardError('folderBusy')
     }
 
-    const run: Run = { folder, tools: this.tools.grant({ cardId, listId }), stopRequested: false, completion: Promise.withResolvers() }
+    const tools = this.tools.grant({ cardId, listId, canConnect })
+    const run: Run = { folder, tools, stopRequested: false, completion: Promise.withResolvers() }
     this.runs.set(cardId, run)
     return run
   }
@@ -158,7 +163,7 @@ export class AgentRunner {
 
       // The process can end before reading its input. Its exit code and error output explain why.
       child.stdin!.on('error', () => {})
-      child.stdin!.end(provider.getInput(request) ?? '')
+      child.stdin!.end(provider.getInput(request, this.options.providers[providerName]) ?? '')
 
       for await (const line of readLines(child.stdout!)) {
         for (const update of parseLine(parser, line)) {
@@ -205,6 +210,11 @@ export class AgentRunner {
 
       case 'quota':
         this.publish({ type: 'quota', provider: this.options.providers[providerName].name, windows: update.windows })
+        break
+
+      case 'serverTools':
+        this.connections.rememberTools(update.server, update.tools)
+        this.publish({ type: 'settings', settings: { servers: this.connections.describe() } })
         break
 
       case 'step': {
