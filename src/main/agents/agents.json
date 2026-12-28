@@ -1,0 +1,89 @@
+{
+  "maxParallel": 2,
+  "mainFolder": "~/Agents",
+  "projectsFolder": "Projects",
+  "contextFiles": [
+    "CLAUDE.md",
+    "GEMINI.md",
+    "PROFILE.md",
+    "MEMORY.md"
+  ],
+  "list": [
+    {
+      "id": "claude-opus",
+      "name": "Opus 5.6",
+      "provider": "claude",
+      "model": "claude-opus-5-6"
+    },
+    {
+      "id": "claude-sonnet",
+      "name": "Sonnet 5.6",
+      "provider": "claude",
+      "model": "claude-sonnet-5-6"
+    },
+    {
+      "id": "claude-haiku",
+      "name": "Haiku 5.5",
+      "provider": "claude",
+      "model": "claude-haiku-5-5"
+    },
+    {
+      "id": "gemini-carbon",
+      "name": "Gemini Carbon",
+      "provider": "antigravity",
+      "model": "gemini-4-carbon-high"
+    },
+    {
+      "id": "gemini-helium",
+      "name": "Gemini Helium",
+      "provider": "antigravity",
+      "model": "gemini-helium-medium"
+    }
+  ],
+  "providers": {
+    "claude": {
+      "name": "Claude",
+      "folder": "Claude",
+      "color": "#D0673F",
+      "command": "claude",
+      "generalArgs": [
+        "--permission-mode",
+        "dontAsk",
+        "--tools",
+        "WebSearch,WebFetch,Agent",
+        "--allowedTools",
+        "WebSearch,WebFetch,Agent,mcp__multiagenttool__add_card,mcp__multiagenttool__propose_decision"
+      ],
+      "codeArgs": [
+        "--permission-mode",
+        "acceptEdits",
+        "--permission-prompts",
+        "none",
+        "--tools",
+        "Read,Edit,Write,Bash,Agent,WebSearch,WebFetch",
+        "--allowedTools",
+        "Agent,WebSearch,WebFetch,Bash(dotnet build *),Bash(dotnet test *),Bash(npm test *),Bash(npm run build *),Bash(node --test *),mcp__multiagenttool__add_card,mcp__multiagenttool__propose_decision",
+        "--disallowedTools",
+        "Bash(git commit *),Bash(git push *),Bash(git -C *)"
+      ]
+    },
+    "antigravity": {
+      "name": "Gemini",
+      "folder": "Gemini",
+      "color": "#4C7DF0",
+      "command": "agy",
+      "generalArgs": [
+        "--settings",
+        "{\"permissions\":{\"allow\":[\"read_url(*)\",\"mcp(multiagenttool/add_card)\",\"mcp(multiagenttool/propose_decision)\"],\"deny\":[\"command(*)\",\"write_file(*)\",\"download_url(*)\",\"execute_url(*)\"]}}"
+      ],
+      "codeArgs": [
+        "--mode",
+        "accept-edits",
+        "--sandbox",
+        "--settings",
+        "{\"permissions\":{\"allow\":[\"read_url(*)\",\"command(ls)\",\"command(cat)\",\"command(head)\",\"command(tail)\",\"command(wc)\",\"command(grep)\",\"command(git status)\",\"command(git diff)\",\"command(git log)\",\"command(git show)\",\"command(dotnet build)\",\"command(dotnet test)\",\"command(npm test)\",\"command(npm run build)\",\"command(node --test)\",\"mcp(multiagenttool/add_card)\",\"mcp(multiagenttool/propose_decision)\"],\"deny\":[\"command(git commit)\",\"command(git push)\",\"command(git -C)\",\"download_url(*)\",\"execute_url(*)\"]}}"
+      ],
+      "codeNote": "Rules of this session: work only inside the current folder. You may run only these commands: ls, cat, head, tail, wc, grep, git status, git diff, git log, git show, dotnet build, dotnet test, npm test, npm run build, node --test. Any other command ends the session, so use your file tools instead. Do not commit."
+    }
+  }
+}

@@ -1,0 +1,141 @@
+import { BookOpen, Trash2 } from 'lucide-react'
+import { type DragEvent, useState } from 'react'
+import type { BoardList, CardView } from '../../shared/types'
+import { AddBox } from './AddBox'
+import type { Dragged } from './BoardPage'
+import { Card } from './Card'
+import type { BoardActions } from './useBoard'
+
+interface ListProps {
+  list: BoardList
+  cards: CardView[]
+  currentSteps: Record<number, string>
+  selectedId: number | null
+  dragged: Dragged | null
+  onDrag(dragged: Dragged | null): void
+  actions: BoardActions
+}
+
+export function List({ list, cards, currentSteps, selectedId, dragged, onDrag, actions }: ListProps) {
+  const [isDropTarget, setIsDropTarget] = useState(false)
+  const { source, projectFolder } = list.context
+  const isDragged = dragged?.type === 'list' && dragged.id === list.id
+
+  function onDragOver(event: DragEvent) {
+    if (dragged?.type === 'card') {
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'move'
+      setIsDropTarget(true)
+    }
+  }
+
+  function onDragLeave(event: DragEvent) {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setIsDropTarget(false)
+    }
+  }
+
+  function onDrop(event: DragEvent) {
+    setIsDropTarget(false)
+    if (dragged?.type === 'card') {
+      event.preventDefault()
+      onDrag(null)
+      void actions.move(dragged.id, list.id, findCardIndex(event))
+    }
+  }
+
+  return (
+    // The column reaches down to the window edge, so a card can be dropped anywhere below the list as well.
+    <div className="column" onDragEnter={onDragOver} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+      <section className={`list${isDropTarget ? ' dropTarget' : ''}${isDragged ? ' dragged' : ''}`} aria-label={list.name}>
+        <div
+          className="listHeader"
+          draggable
+          onDragStart={(x) => startDrag(x, list.name, () => onDrag({ type: 'list', id: list.id }))}
+          onDragEnd={() => onDrag(null)}
+        >
+          <ListName name={list.name} onRename={(name) => actions.renameList(list.id, name)} />
+          {cards.length > 0
+            ? <span className="count">{cards.length}</span>
+            : (
+              <button className="plain round" onClick={() => void actions.removeList(list.id)} aria-label="Listeyi sil" title="Listeyi sil">
+                <Trash2 size={14} />
+              </button>
+            )}
+        </div>
+
+        <p className="muted listContext" title={projectFolder ? `Kod klasörü: ${projectFolder}` : undefined}>
+          <BookOpen size={13} />
+          {source ?? 'Bu adda bir proje klasörü yok'}
+        </p>
+
+        <div className="cards">
+          {cards.map((card) => (
+            <Card
+              key={card.id}
+              card={card}
+              projectFolder={projectFolder}
+              currentStep={currentSteps[card.id] ?? ''}
+              isSelected={card.id === selectedId}
+              isDragged={dragged?.type === 'card' && dragged.id === card.id}
+              onDragStart={(x) => startDrag(x, card.title, () => onDrag({ type: 'card', id: card.id }))}
+              onDragEnd={() => onDrag(null)}
+              onSelect={() => void actions.select(card.id)}
+            />
+          ))}
+        </div>
+
+        <AddBox label="Kart ekle" placeholder="Ne yapılacak?" onAdd={(title) => actions.addCard(list.id, title)} />
+      </section>
+    </div>
+  )
+}
+
+function ListName({ name, onRename }: { name: string; onRename(name: string): Promise<boolean> }) {
+  const [draft, setDraft] = useState<string | null>(null)
+
+  async function rename() {
+    if (draft !== null && draft.trim() !== name) {
+      await onRename(draft)
+    }
+
+    setDraft(null)
+  }
+
+  if (draft === null) {
+    return <button className="listName" title="Adını değiştir" onClick={() => setDraft(name)}>{name}</button>
+  }
+
+  return (
+    <input
+      autoFocus
+      className="listName"
+      value={draft}
+      aria-label="Liste adı"
+      onChange={(x) => setDraft(x.target.value)}
+      onBlur={() => void rename()}
+      onKeyDown={(x) => {
+        if (x.key === 'Escape') {
+          setDraft(null)
+        } else if (x.key === 'Enter' && !x.nativeEvent.isComposing) {
+          x.currentTarget.blur()
+        }
+      }}
+    />
+  )
+}
+
+function startDrag(event: DragEvent, text: string, onStarted: () => void) {
+  event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer.setData('text/plain', text)
+  // Chromium ends the drag when the page changes while it is starting.
+  setTimeout(onStarted)
+}
+
+// Counts the other cards whose middle is above the pointer.
+function findCardIndex(event: DragEvent): number {
+  return [...event.currentTarget.querySelectorAll('.card:not(.dragged)')].filter((x) => {
+    const { top, height } = x.getBoundingClientRect()
+    return event.clientY > top + height / 2
+  }).length
+}

@@ -1,0 +1,168 @@
+import { join } from 'node:path'
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import type { BoardApi, BoardEvent, BoardSnapshot, CardInput, Result, SessionInput } from '../shared/types'
+import { antigravityProvider } from './agents/antigravity'
+import { claudeProvider } from './agents/claude'
+import { type AgentOptions, loadAgentOptions } from './agents/options'
+import { AgentRunner } from './board/agentRunner'
+import { AppFolders, getProjects } from './board/appFolders'
+import { BoardError } from './board/boardError'
+import { BoardService } from './board/boardService'
+import { BoardTools } from './board/boardTools'
+import { getSearchPath } from './board/commandLocator'
+import { Database } from './board/database'
+import { ProjectContexts } from './board/projectContexts'
+
+const STOP_TIMEOUT = 5000
+
+let window: BrowserWindow | null = null
+
+// Lets a test run use its own data instead of the user's board.
+if (process.env.MULTIAGENTTOOL_DATA) {
+  app.setPath('userData', process.env.MULTIAGENTTOOL_DATA)
+}
+
+// A second instance would mark the agents of the first one as stopped.
+if (app.requestSingleInstanceLock()) {
+  app.on('second-instance', () => {
+    window?.restore()
+    window?.focus()
+  })
+  void app.whenReady().then(start)
+} else {
+  app.quit()
+}
+
+async function start(): Promise<void> {
+  try {
+    const folders = new AppFolders(app.getPath('userData'))
+    const options = loadAgentOptions(folders.data)
+    const db = new Database(folders.database)
+    const tools = new BoardTools({
+      getLists: () => board.getLists(),
+      create: (listId, input) => board.create(listId, input),
+      proposeDecision: (cardId, listId, text) => board.proposeDecision(cardId, listId, text)
+    })
+    const runner = new AgentRunner(
+      db, options, { claude: claudeProvider, antigravity: antigravityProvider }, folders, tools, publish)
+    const contexts = new ProjectContexts(options)
+    const board = new BoardService(db, runner, options, contexts, publish)
+
+    await tools.open()
+    registerApi(board, options, contexts)
+    // The notes may have been changed in another program.
+    app.on('browser-window-focus', () => board.publishLists())
+    stopAgentsOnQuit(runner)
+  } catch (error) {
+    dialog.showErrorBox('MultiAgentTool', error instanceof Error ? error.message : String(error))
+    app.exit(1)
+    return
+  }
+
+  // Reads the PATH ahead of time, so the first card starts without a delay.
+  void getSearchPath()
+  createWindow()
+}
+
+function publish(event: BoardEvent): void {
+  if (window && !window.isDestroyed()) {
+    window.webContents.send('event', event)
+  }
+}
+
+function createWindow(): void {
+  window = new BrowserWindow({
+    title: 'MultiAgentTool',
+    width: 1320,
+    height: 840,
+    minWidth: 820,
+    minHeight: 520,
+    show: false,
+    autoHideMenuBar: true,
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    webPreferences: { preload: join(__dirname, '../preload/index.js'), sandbox: true }
+  })
+  window.once('ready-to-show', () => window?.show())
+
+  // The window only ever shows the board. Links open in the user's browser.
+  window.webContents.on('will-navigate', (event) => event.preventDefault())
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    if (['http:', 'https:'].includes(new URL(url).protocol)) {
+      void shell.openExternal(url)
+    }
+
+    return { action: 'deny' }
+  })
+  window.webContents.session.setPermissionRequestHandler((_, __, answer) => answer(false))
+
+  if (process.env.ELECTRON_RENDERER_URL) {
+    void window.loadURL(process.env.ELECTRON_RENDERER_URL)
+  } else {
+    void window.loadFile(join(__dirname, '../renderer/index.html'))
+  }
+}
+
+function registerApi(board: BoardService, options: AgentOptions, contexts: ProjectContexts): void {
+  handle('load', (): BoardSnapshot => ({
+    lists: board.getLists(),
+    agents: options.list.map(({ id, name, provider }) => ({
+      id, name, provider: options.providers[provider].name, color: options.providers[provider].color
+    })),
+    projects: getProjects(),
+    listNames: contexts.getProjects(),
+    cards: board.getCards()
+  }))
+  handle('getSessions', (cardId: number) => board.getSessions(cardId))
+  handle('addList', (name: string) => board.addList(name))
+  handle('renameList', (listId: number, name: string) => board.renameList(listId, name))
+  handle('moveList', (listId: number, index: number) => board.moveList(listId, index))
+  handle('removeList', (listId: number) => board.removeList(listId))
+  handle('create', (listId: number, title: string) => void board.create(listId, { title, description: '' }))
+  handle('update', (cardId: number, input: CardInput) => board.update(cardId, input))
+  handle('remove', (cardId: number) => board.remove(cardId))
+  handle('move', (cardId: number, listId: number, index: number) => board.move(cardId, listId, index))
+  handle('start', (cardId: number, agentId: string) => board.start(cardId, agentId))
+  handle('startNew', (input: SessionInput) => board.startNew(input))
+  handle('reply', (cardId: number, text: string) => board.reply(cardId, text))
+  handle('stop', (cardId: number) => board.stop(cardId))
+  handle('decide', (decisionId: number, isApproved: boolean) => board.decide(decisionId, isApproved))
+  handle('pickFolder', async () => {
+    const result = await dialog.showOpenDialog(window!, { properties: ['openDirectory', 'createDirectory'] })
+    return result.filePaths[0] ?? null
+  })
+}
+
+function handle<Arguments extends never[], Value>(
+  name: keyof BoardApi, action: (...values: Arguments) => Value | Promise<Value>
+): void {
+  ipcMain.handle(name, async (_, ...values): Promise<Result<Value>> => {
+    try {
+      return { ok: true, value: await action(...(values as Arguments)) }
+    } catch (error) {
+      if (error instanceof BoardError) {
+        return { ok: false, code: error.code, message: error.message }
+      }
+
+      console.error(`${name} failed`, error)
+      return { ok: false, message: error instanceof Error ? error.message : String(error) }
+    }
+  })
+}
+
+function stopAgentsOnQuit(runner: AgentRunner): void {
+  let stopping = false
+
+  app.on('window-all-closed', () => app.quit())
+  app.on('before-quit', (event) => {
+    if (runner.runningCount === 0) {
+      return
+    }
+
+    event.preventDefault()
+    if (!stopping) {
+      stopping = true
+      const timeout = new Promise((done) => setTimeout(done, STOP_TIMEOUT))
+      void Promise.race([runner.stopAll(), timeout]).finally(() => app.exit())
+    }
+  })
+}

@@ -1,0 +1,60 @@
+import { beforeEach, expect, test } from 'vitest'
+import { ClaudeStreamParser } from '../src/main/agents/claude'
+
+const AGENT_CALL =
+  '{"type":"assistant","uuid":"u1","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Agent","input":{"description":"Find it","prompt":"Look for blue"}}]}}'
+
+let parser: ClaudeStreamParser
+
+beforeEach(() => {
+  parser = new ClaudeStreamParser()
+})
+
+test('the first line gives the conversation id', () => {
+  expect(parser.parse('{"type":"system","subtype":"init","session_id":"abc"}'))
+    .toEqual([{ type: 'conversation', externalId: 'abc' }])
+})
+
+test('steps of a sub-agent point to the call that started them', () => {
+  const [call] = parser.parse(AGENT_CALL)
+  const [inner] = parser.parse(
+    '{"type":"assistant","uuid":"u2","parent_tool_use_id":"toolu_1","message":{"content":[{"type":"text","text":"blue"}]}}')
+
+  expect(call).toMatchObject({ key: 'toolu_1', kind: 'agent', title: 'Find it', body: 'Look for blue' })
+  expect(inner).toMatchObject({ kind: 'text', parentKey: 'toolu_1', body: 'blue' })
+})
+
+test('a background agent stays open until its notification', () => {
+  parser.parse(AGENT_CALL)
+  parser.parse('{"type":"system","subtype":"task_started","tool_use_id":"toolu_1","is_backgrounded":true}')
+
+  expect(parser.parse(
+    '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"Async agent launched"}]}]}}'))
+    .toEqual([])
+  expect(parser.parse(
+    '{"type":"system","subtype":"task_notification","tool_use_id":"toolu_1","status":"completed","summary":"blue"}'))
+    .toEqual([{ type: 'step', key: 'toolu_1', state: 'done', output: 'blue' }])
+})
+
+test('a tool error fails the step', () => {
+  expect(parser.parse(
+    '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":"denied"}]}}'))
+    .toEqual([{ type: 'step', key: 'toolu_2', state: 'failed', output: 'denied' }])
+})
+
+test('the result adds up the tokens of all models', () => {
+  expect(parser.parse(
+    '{"type":"result","subtype":"success","is_error":false,"modelUsage":{"a":{"inputTokens":6,"outputTokens":10,"cacheReadInputTokens":900,"cacheCreationInputTokens":100},"b":{"inputTokens":4,"outputTokens":5}}}'))
+    .toEqual([{ type: 'tokens', input: 110, output: 15 }])
+})
+
+test('a failed result reports the reason', () => {
+  expect(parser.parse('{"type":"result","subtype":"success","is_error":true,"result":"Limit reached"}'))
+    .toEqual([{ type: 'failed', error: 'Limit reached' }])
+})
+
+test('a rate limit event gives the quota', () => {
+  expect(parser.parse(
+    '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.11,"resetsAt":1798493400}}}}'))
+    .toEqual([{ type: 'quota', windows: [{ name: 'five_hour', utilization: 0.11 }] }])
+})

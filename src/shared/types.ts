@@ -1,0 +1,169 @@
+// Types used by both the main process and the user interface.
+
+export type CardKind = 'general' | 'code'
+export type SessionState = 'running' | 'finished' | 'failed' | 'stopped'
+export type StepKind = 'user' | 'text' | 'thinking' | 'tool' | 'agent'
+export type StepState = 'running' | 'done' | 'failed'
+
+export interface CardInput {
+  title: string
+  description: string
+  kind: CardKind
+  // Project folder the agent works in. Only used for code cards. Null stands for the project of the list.
+  folder: string | null
+}
+
+// What a session that does not start from the board needs.
+export interface SessionInput {
+  agentId: string
+  prompt: string
+  kind: CardKind
+  folder: string | null
+}
+
+// Something an agent wants to have remembered. It is written to the notes only when the user approves it.
+export interface Decision {
+  id: number
+  // Name of the list, and so of the project, whose notes get it.
+  project: string
+  text: string
+}
+
+export interface CardView extends CardInput {
+  id: number
+  // Null when the session was started without a card on the board.
+  listId: number | null
+  position: number
+  // The latest session of the card.
+  session: SessionView | null
+  // Decisions that wait for an answer of the user.
+  decisions: Decision[]
+}
+
+// One conversation between a card and an agent. Replies continue the same session.
+export interface SessionView {
+  id: number
+  cardId: number
+  agentId: string
+  agentName: string
+  state: SessionState
+  error: string | null
+  startedAt: string
+  endedAt: string | null
+  // Tokens read from the cache are not included.
+  inputTokens: number
+  outputTokens: number
+  canContinue: boolean
+}
+
+export interface StepView {
+  cardId: number
+  sessionId: number
+  // Identifies the step inside its session, so later events can update it.
+  key: string
+  // Key of the agent step that started the sub-agent this step belongs to.
+  parentKey: string | null
+  kind: StepKind
+  state: StepState
+  // For steps of the user: where the project notes sent along come from.
+  title: string
+  body: string
+  output: string
+}
+
+export interface SessionHistory {
+  session: SessionView
+  steps: StepView[]
+}
+
+export interface QuotaWindow {
+  name: string
+  // Between 0 and 1.
+  utilization: number
+}
+
+// What is known about the project a list is named after.
+export interface ListContext {
+  // Folder with the notes, such as "Projects/Universal3D". Null when there are none.
+  source: string | null
+  // Folder with the code, when the notes name it.
+  projectFolder: string | null
+}
+
+export interface BoardList {
+  id: number
+  name: string
+  context: ListContext
+}
+
+export interface AgentInfo {
+  id: string
+  name: string
+  provider: string
+  color: string
+}
+
+export interface BoardSnapshot {
+  lists: BoardList[]
+  agents: AgentInfo[]
+  // Folders to choose from for code.
+  projects: string[]
+  // Projects with notes, as names for new lists.
+  listNames: string[]
+  cards: CardView[]
+}
+
+export type BoardEvent =
+  // All lists, from left to right.
+  | { type: 'lists'; lists: BoardList[] }
+  | { type: 'card'; card: CardView }
+  | { type: 'cardDeleted'; cardId: number }
+  // All decisions of the card that still wait for an answer.
+  | { type: 'decisions'; cardId: number; decisions: Decision[] }
+  | { type: 'session'; session: SessionView }
+  | { type: 'step'; step: StepView }
+  // The provider is the name to show.
+  | { type: 'quota'; provider: string; windows: QuotaWindow[] }
+
+export type BoardErrorCode =
+  | 'invalidCard'
+  | 'folderNotFound'
+  | 'invalidList'
+  | 'unknownList'
+  | 'listNotEmpty'
+  | 'unknownAgent'
+  | 'contextTooLarge'
+  | 'noProject'
+  | 'cardRunning'
+  | 'cardNotRunning'
+  | 'tooManyRunning'
+  | 'folderBusy'
+  | 'noConversation'
+  | 'commandNotFound'
+
+// Errors lose their type on the way to the user interface, so results are sent as data.
+export type Result<T> = { ok: true; value: T } | { ok: false; code?: BoardErrorCode; message: string }
+
+// What the user interface can ask the main process to do.
+export interface BoardApi {
+  platform: string
+  load(): Promise<Result<BoardSnapshot>>
+  getSessions(cardId: number): Promise<Result<SessionHistory[]>>
+  addList(name: string): Promise<Result<void>>
+  renameList(listId: number, name: string): Promise<Result<void>>
+  moveList(listId: number, index: number): Promise<Result<void>>
+  removeList(listId: number): Promise<Result<void>>
+  create(listId: number, title: string): Promise<Result<void>>
+  update(cardId: number, input: CardInput): Promise<Result<void>>
+  remove(cardId: number): Promise<Result<void>>
+  move(cardId: number, listId: number, index: number): Promise<Result<void>>
+  start(cardId: number, agentId: string): Promise<Result<void>>
+  // Returns the id of the card that holds the session.
+  startNew(input: SessionInput): Promise<Result<number>>
+  reply(cardId: number, text: string): Promise<Result<void>>
+  stop(cardId: number): Promise<Result<void>>
+  // Approving writes the decision to the notes of its project. No agent starts.
+  decide(decisionId: number, isApproved: boolean): Promise<Result<void>>
+  pickFolder(): Promise<Result<string | null>>
+  onEvent(listener: (event: BoardEvent) => void): () => void
+}

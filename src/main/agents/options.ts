@@ -1,0 +1,40 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import defaults from './agents.json'
+
+export interface AgentDefinition {
+  id: string
+  name: string
+  provider: string
+  model: string
+}
+
+export interface ProviderOptions {
+  // How the provider is shown on the board.
+  name: string
+  color: string
+  // Folder inside the main folder with notes only for agents of this provider.
+  folder: string
+  command: string
+  generalArgs: string[]
+  codeArgs: string[]
+  // Added to the prompt of code cards, for limits the tool does not explain to the agent itself.
+  codeNote?: string
+}
+
+export interface AgentOptions {
+  maxParallel: number
+  mainFolder: string
+  // Folder inside the main folder with one folder per project. All providers share it.
+  projectsFolder: string
+  // Files with notes that agents get to read, in this order.
+  contextFiles: string[]
+  list: AgentDefinition[]
+  providers: Record<string, ProviderOptions>
+}
+
+// Uses the built-in agents.json unless the data folder has its own copy.
+export function loadAgentOptions(dataFolder: string): AgentOptions {
+  const customFile = join(dataFolder, 'agents.json')
+  return existsSync(customFile) ? (JSON.parse(readFileSync(customFile, 'utf8')) as AgentOptions) : defaults
+}
