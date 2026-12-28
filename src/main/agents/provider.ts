@@ -6,6 +6,8 @@ import type { ProviderOptions } from './options'
 export interface AgentAccess {
   // MCP servers of the project, by name.
   servers: Record<string, McpServer>
+  // Tools of those servers that are not open, as far as they are known.
+  closedTools: Record<string, string[]>
   permissions: Permissions
 }
 
@@ -24,14 +26,14 @@ export interface AgentRequest extends AgentAccess {
 export const TOOL_SERVER = 'multiagenttool'
 
 export interface AgentProvider {
-  // Whether agents can use the MCP servers of a project.
-  supportsServers: boolean
   getArguments(request: AgentRequest, options: ProviderOptions): string[]
   // Files to write to the setup folder before the start, by their path.
   getSetupFiles?(request: AgentRequest): Record<string, string>
   getEnvironment?(request: AgentRequest): Record<string, string>
   // Text written to standard input, or null when the prompt is an argument.
   getInput(request: AgentRequest, options: ProviderOptions): string | null
+  // Finds out after the run which MCP servers were reached, when the output does not say it.
+  readServers?(request: AgentRequest, startedAt: number): AgentUpdate[]
   createParser(inputTokens: number, outputTokens: number): AgentStreamParser
 }
 

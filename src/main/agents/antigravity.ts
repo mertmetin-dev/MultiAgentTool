@@ -1,28 +1,90 @@
 import { randomUUID } from 'node:crypto'
-import type { StepState } from '../../shared/types'
+import { readdirSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { McpServer, StepState } from '../../shared/types'
 import { get, getList, getNumber, getText, toReadableText } from './json'
-import { type AgentProvider, type AgentStreamParser, type AgentUpdate, TOOL_SERVER } from './provider'
+import type { ProviderOptions } from './options'
+import { type AgentProvider, type AgentRequest, type AgentStreamParser, type AgentUpdate, TOOL_SERVER } from './provider'
+import { addRules, getPermissionRules } from './rules'
+
+// The tool writes a file per MCP tool here, again in every run, for every server it reached.
+const REACHED_SERVERS = join(homedir(), '.gemini', 'antigravity-cli', 'mcp')
 
 // Runs the installed Antigravity CLI. The tool signs in on its own; this app never reads its login.
 export const antigravityProvider: AgentProvider = {
-  supportsServers: false,
   getArguments: (request, options) => [
-    '-p', request.kind === 'code' && options.codeNote ? `${request.prompt}\n\n${options.codeNote}` : request.prompt,
+    '-p', addRules(request, options),
     '--model', request.model, '--output-format', 'stream-json', '--disable-slash-commands',
     // Without a shared server, ending the process also ends the agent.
     '--no-server',
     // Tool servers can only be given in a file. A folder of its own keeps that file out of the user's project.
     '--add-dir', request.setupFolder,
     ...(request.kind === 'code' ? options.codeArgs : options.generalArgs),
+    ...(request.kind === 'code' && options.codeRules ? ['--settings', getSettings(request, options)] : []),
     ...(request.externalId === null ? [] : ['--conversation', request.externalId])
   ],
-  getSetupFiles: ({ tools }) => ({
+  getSetupFiles: ({ tools, servers }) => ({
     '.agents/mcp_config.json': JSON.stringify({
-      mcpServers: { [TOOL_SERVER]: { serverUrl: tools.url, headers: { Authorization: `Bearer ${tools.token}` } } }
+      mcpServers: {
+        ...Object.fromEntries(Object.entries(servers).map(([name, server]) => [name, toConfig(server)])),
+        [TOOL_SERVER]: { serverUrl: tools.url, headers: { Authorization: `Bearer ${tools.token}` } }
+      }
     })
   }),
   getInput: () => null,
+  readServers: ({ servers }, startedAt) => readServers(REACHED_SERVERS, Object.keys(servers), startedAt),
   createParser: (inputTokens, outputTokens) => new AntigravityStreamParser(inputTokens, outputTokens)
+}
+
+// A tool that is denied by name only fails. Any other tool without permission would end the session without an answer.
+function getSettings(request: AgentRequest, options: ProviderOptions): string {
+  const toRules = (name: string, tools: string[]) => tools.map((x) => `mcp(${name}/${x})`)
+  const rules = getPermissionRules(request, options)
+  return JSON.stringify({
+    permissions: {
+      allow: [
+        ...options.codeRules!.allow, ...rules.flatMap((x) => x.allow),
+        ...Object.entries(request.servers).flatMap(([name, x]) => toRules(name, x.allowedTools))
+      ],
+      deny: [
+        ...options.codeRules!.deny, ...rules.flatMap((x) => x.deny),
+        ...Object.entries(request.closedTools).flatMap(([name, x]) => toRules(name, x))
+      ]
+    }
+  })
+}
+
+// The tool does not fill in environment variables itself. The file is private and removed after the run.
+function toConfig({ command, args = [], env = {}, url, headers = {} }: McpServer): object {
+  const fill = (text: string) => text.replace(/\$\{(\w+)\}/g, (whole, name: string) => process.env[name] ?? whole)
+  const fillAll = (values: Record<string, string>) => Object.fromEntries(Object.entries(values).map(([name, x]) => [name, fill(x)]))
+  return url
+    ? { serverUrl: fill(url), headers: fillAll(headers) }
+    : { command: fill(command ?? ''), args: args.map(fill), env: fillAll(env) }
+}
+
+// The output says nothing about servers. Says nothing either when not even the server of this app left files,
+// because then they are somewhere else.
+export function readServers(folder: string, names: string[], startedAt: number): AgentUpdate[] {
+  const runId = randomUUID().slice(0, 8)
+  return readTools(folder, TOOL_SERVER, startedAt).length === 0 ? [] : names.map((server): AgentUpdate => {
+    const tools = readTools(folder, server, startedAt)
+    return tools.length > 0
+      ? { type: 'serverTools', server, tools }
+      : { type: 'step', key: `${runId}:${server}`, kind: 'connection', state: 'failed', title: server, output: '' }
+  })
+}
+
+function readTools(folder: string, server: string, startedAt: number): string[] {
+  try {
+    return readdirSync(join(folder, server))
+      .filter((x) => x.endsWith('.json') && statSync(join(folder, server, x)).mtimeMs >= startedAt)
+      .map((x) => x.slice(0, -'.json'.length))
+      .sort()
+  } catch {
+    return []
+  }
 }
 
 export class AntigravityStreamParser implements AgentStreamParser {
@@ -56,7 +118,8 @@ export class AntigravityStreamParser implements AgentStreamParser {
   private parseStep(step: unknown): AgentUpdate[] {
     const updates: AgentUpdate[] = []
     const key = `${this.runId}:${getNumber(step, 'step_index')}`
-    const state = readState(getText(step, 'state'))
+    const error = getText(get(get(step, 'tool_info'), 'error'), 'message')
+    const state = error?.startsWith('permission check failed') ? 'denied' : readState(getText(step, 'state'))
     const type = getText(step, 'step_type')
     const delta = getText(step, 'text_delta')
 
@@ -75,7 +138,7 @@ export class AntigravityStreamParser implements AgentStreamParser {
         type: 'step', key, kind: 'tool', state,
         title: (isServerTool ? getText(call, 'ToolName') : undefined) ?? getText(step, 'tool_name'),
         body: parameters === undefined ? undefined : toReadableText(parameters),
-        output: getText(get(info, 'error'), 'message') ?? getText(info, 'output')
+        output: error ?? getText(info, 'output')
       })
     } else if (type === 'subagent') {
       // The CLI reports that a sub-agent started, but not the steps it takes.

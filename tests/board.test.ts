@@ -43,7 +43,9 @@ beforeEach(async () => {
   const commands = { quick, other: quick, where, slow, slow2: slow, slow3: slow, broken, missing: 'no-such-command-here' }
   const names = Object.keys(commands)
 
-  const rule = (name: string) => ({ open: { args: [`--open-${name}`], note: '' }, blocked: { args: [`--no-${name}`], note: '' } })
+  const rule = (name: string) => ({
+    open: { allow: [`open-${name}`], deny: [], note: '' }, blocked: { allow: [], deny: [`no-${name}`], note: '' }
+  })
   const codePermissions = { deleteFiles: rule('delete'), commit: rule('commit'), push: rule('push') }
   const options: AgentOptions = {
     maxParallel: 2,
@@ -66,7 +68,7 @@ beforeEach(async () => {
     proposeConnection: (...proposal) => board.proposeConnection(...proposal)
   })
   await tools.open()
-  runner = new AgentRunner(db, options, Object.fromEntries(names.map((x) => [x, { ...claudeProvider, supportsServers: x !== 'other' }])), folders, tools, connections, (x) => events.push(x))
+  runner = new AgentRunner(db, options, Object.fromEntries(names.map((x) => [x, claudeProvider])), folders, tools, connections, (x) => events.push(x))
   board = new BoardService(db, runner, options, new ProjectContexts(options), connections, new PermissionStore(folders.permissions), (x) => events.push(x))
   board.addList('Demo')
   board.addList('Second')
@@ -145,10 +147,10 @@ test('a board of version 1 keeps its cards and sessions', () => {
 })
 
 test('an agent can add a card, but only while it runs', async () => {
-  const access = tools.grant({ cardId: 1, listId: todo(), canConnect: false })
+  const access = tools.grant({ cardId: 1, listId: todo() })
   const add = (input: object) => callTool(access, 'tools/call', { name: 'add_card', arguments: input })
 
-  expect(await callTool(access, 'tools/list', {})).toMatchObject({ result: { tools: [{ name: 'add_card' }, { name: 'propose_decision' }] } })
+  expect(await callTool(access, 'tools/list', {})).toMatchObject({ result: { tools: [{ name: 'add_card' }, { name: 'propose_decision' }, { name: 'propose_connection' }] } })
   expect(await add({ title: 'Milk', description: 'Two bottles' })).toMatchObject({ result: { content: [{ type: 'text' }] } })
   expect(await add({ title: 'Other', list: 'No such list' })).toMatchObject({ result: { isError: true } })
   expect(await add({ title: ' ' })).toMatchObject({ result: { isError: true } })
@@ -190,7 +192,7 @@ test('a proposed decision reaches the notes only when the user approves it', asy
   const card = create('Task')
   await board.start(card.id, 'quick')
   await waitForEnd(card.id)
-  const access = tools.grant({ cardId: card.id, listId: todo(), canConnect: false })
+  const access = tools.grant({ cardId: card.id, listId: todo() })
   const propose = (decision: string) => callTool(access, 'tools/call', { name: 'propose_decision', arguments: { decision } })
 
   expect(await propose('Save as JSON,\n## because it is simple')).not.toHaveProperty('result.isError')
@@ -256,7 +258,7 @@ test('only code cards of a project get its MCP servers', async () => {
   expect(read('arguments.txt')).toContain('--allowedTools mcp__Unity__get_scene,mcp__Unity__save')
   expect(read('arguments.txt')).not.toContain('Other')
   expect(read('arguments.txt')).not.toContain('"allowedTools"')
-  expect(read('prompt.txt')).toBe('Task: Code\n\nRules.    Of the MCP server Unity, only these tools are open: get_scene, save.')
+  expect(read('prompt.txt')).toBe('Task: Code\n\nRules. Of the MCP server Unity, only these tools are open: get_scene, save.')
 
   // A reply reads the settings again.
   writeConnections({ mcpServers: { Unity: UNITY }, projects: {} })
@@ -265,9 +267,6 @@ test('only code cards of a project get its MCP servers', async () => {
   expect(read('arguments.txt')).not.toContain('Unity')
 
   writeConnections({ mcpServers: { Unity: UNITY }, projects: { Demo: { mcpServers: ['Unity'] } } })
-  await board.start(code.id, 'other')
-  await waitForEnd(code.id)
-  expect(read('arguments.txt')).not.toContain('Unity')
   const general = create('Task')
   await board.start(general.id, 'quick')
   await waitForEnd(general.id)
@@ -281,25 +280,25 @@ test('everything is blocked until the user opens it', async () => {
   const run = async () => {
     await board.start(card.id, 'quick')
     await waitForEnd(card.id)
-    return read('arguments.txt').match(/--(open|no)-\w+/g)
+    return read('arguments.txt').match(/\b(open|no)-\w+/g)
   }
-  expect(await run()).toEqual(['--no-delete', '--no-commit', '--no-push'])
+  expect(await run()).toEqual(['no-delete', 'no-commit', 'no-push'])
 
   board.setPermission('commit', true)
   expect(board.getSettings().permissions).toEqual({ deleteFiles: false, commit: true, push: false })
-  expect(await run()).toEqual(['--no-delete', '--open-commit', '--no-push'])
+  expect(await run()).toEqual(['no-delete', 'open-commit', 'no-push'])
   board.setPermission('commit', false)
-  expect(await run()).toEqual(['--no-delete', '--no-commit', '--no-push'])
+  expect(await run()).toEqual(['no-delete', 'no-commit', 'no-push'])
 
   for (const text of ['{', '[]', 'null', '{"push":"yes","commit":1}']) {
     writeFileSync(join(root, 'data/permissions.json'), text)
-    expect(await run()).toEqual(['--no-delete', '--no-commit', '--no-push'])
+    expect(await run()).toEqual(['no-delete', 'no-commit', 'no-push'])
   }
 
   const general = create('Task')
   await board.start(general.id, 'quick')
   await waitForEnd(general.id)
-  expect(read('arguments.txt')).not.toMatch(/--(open|no)-/)
+  expect(read('arguments.txt')).not.toMatch(/\b(open|no)-/)
 })
 
 test('the tools of a server can be opened and closed', () => {
@@ -340,7 +339,7 @@ test('settings that are not valid start nothing', async () => {
   expect(runner.runningCount).toBe(0)
 
   // Agents without servers keep working.
-  const access = tools.grant({ cardId: card.id, listId: todo(), canConnect: true })
+  const access = tools.grant({ cardId: card.id, listId: todo() })
   expect(await callTool(access, 'tools/list', {})).toHaveProperty('result.tools.length', 3)
 })
 
@@ -350,7 +349,7 @@ test('a proposed connection is saved only when the user approves it', async () =
   const card = create('Task')
   await board.start(card.id, 'quick')
   await waitForEnd(card.id)
-  const access = tools.grant({ cardId: card.id, listId: todo(), canConnect: true })
+  const access = tools.grant({ cardId: card.id, listId: todo() })
   const propose = (input: object) => callTool(access, 'tools/call', { name: 'propose_connection', arguments: { reason: 'Scenes', ...input } })
 
   for (const input of [
@@ -397,11 +396,6 @@ test('a proposed connection is saved only when the user approves it', async () =
   await board.reply(card.id, 'Go on')
   await waitForEnd(card.id)
   expect(read('prompt.txt')).toMatch(/- approved: connection to the MCP server Unity\n- approved: [^]*Web\n- rejected: [^]*Unity\n- rejected: [^]*Unity\n\nGo on$/)
-})
-
-test('an agent that can not use servers can not propose one', async () => {
-  const access = tools.grant({ cardId: 1, listId: todo(), canConnect: false })
-  expect(await callTool(access, 'tools/call', { name: 'propose_connection', arguments: { name: 'Unity', reason: 'a' } })).toHaveProperty('error')
 })
 
 test('all providers read the same project, but only their own notes', async () => {

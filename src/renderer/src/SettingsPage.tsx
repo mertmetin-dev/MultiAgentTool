@@ -18,7 +18,6 @@ export function SettingsPage({ settings, actions }: { settings: Settings | null;
             <h3>Kod kartlarının izinleri</h3>
             <p className="muted">
               Kapalı olan her şey ajan için engellidir. Değişiklik, ajana göndereceğin bir sonraki mesajdan itibaren geçerli olur.
-              Bu izinler yalnızca Claude ajanları için, Gemini ajanlarında üçü de hep kapalı.
             </p>
             {PERMISSIONS.map(({ name, title, description }) => (
               <label key={name} className="switchRow">

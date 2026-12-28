@@ -10,8 +10,10 @@ export interface AgentDefinition {
   model: string
 }
 
-interface PermissionRule {
-  args: string[]
+export interface PermissionRule {
+  // Permissions as the command-line tool writes them.
+  allow: string[]
+  deny: string[]
   // Added to codeNote.
   note: string
 }
@@ -25,9 +27,11 @@ export interface ProviderOptions {
   command: string
   generalArgs: string[]
   codeArgs: string[]
+  // Permissions for code cards, when the tool takes them as settings instead of arguments.
+  codeRules?: Pick<PermissionRule, 'allow' | 'deny'>
   // Added to the prompt of code cards, for limits the tool does not explain to the agent itself.
   codeNote?: string
-  // How to open and block what the user can choose in the settings. Without it, codeArgs has to block everything.
+  // How to open and block what the user can choose in the settings. Without it, everything has to be blocked above.
   codePermissions?: Record<keyof Permissions, { open: PermissionRule; blocked: PermissionRule }>
 }
 

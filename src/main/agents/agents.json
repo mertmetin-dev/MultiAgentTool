@@ -69,19 +69,16 @@
       "codeNote": "Rules of this session: nobody can answer permission prompts, so everything that is not open is refused. Work only inside the current folder. With Bash you may read files, run git status, git diff, git log and git show without -C, and run dotnet build, dotnet test, npm test, npm run build and node --test. Run commands one by one, without variables or command substitution.",
       "codePermissions": {
         "deleteFiles": {
-          "open": { "args": [], "note": "You may delete files with rm, but only files you made in this session." },
-          "blocked": { "args": ["--disallowedTools", "Bash(rm *),Bash(rmdir *)"], "note": "You can not delete files." }
+          "open": { "allow": [], "deny": [], "note": "You may delete files with rm, but only files you made in this session." },
+          "blocked": { "allow": [], "deny": ["Bash(rm *)", "Bash(rmdir *)"], "note": "You can not delete files." }
         },
         "commit": {
-          "open": {
-            "args": ["--allowedTools", "Bash(git add *),Bash(git commit *)"],
-            "note": "You may commit your own changes with git add and git commit when the task asks for it."
-          },
-          "blocked": { "args": ["--disallowedTools", "Bash(git commit *)"], "note": "You can not commit." }
+          "open": { "allow": ["Bash(git add *)", "Bash(git commit *)"], "deny": [], "note": "You may commit your own changes with git add and git commit when the task asks for it." },
+          "blocked": { "allow": [], "deny": ["Bash(git commit *)"], "note": "You can not commit." }
         },
         "push": {
-          "open": { "args": ["--allowedTools", "Bash(git push *)"], "note": "You may push with git push when the task asks for it. Never force it." },
-          "blocked": { "args": ["--disallowedTools", "Bash(git push *)"], "note": "You can not push." }
+          "open": { "allow": ["Bash(git push *)"], "deny": [], "note": "You may push with git push when the task asks for it. Never force it." },
+          "blocked": { "allow": [], "deny": ["Bash(git push *)"], "note": "You can not push." }
         }
       }
     },
@@ -92,16 +89,56 @@
       "command": "agy",
       "generalArgs": [
         "--settings",
-        "{\"permissions\":{\"allow\":[\"read_url(*)\",\"mcp(multiagenttool/add_card)\",\"mcp(multiagenttool/propose_decision)\"],\"deny\":[\"command(*)\",\"write_file(*)\",\"download_url(*)\",\"execute_url(*)\"]}}"
+        "{\"permissions\":{\"allow\":[\"read_url(*)\",\"mcp(multiagenttool/add_card)\",\"mcp(multiagenttool/propose_decision)\",\"mcp(multiagenttool/propose_connection)\"],\"deny\":[\"command(*)\",\"write_file(*)\",\"download_url(*)\",\"execute_url(*)\"]}}"
       ],
       "codeArgs": [
         "--mode",
         "accept-edits",
-        "--sandbox",
-        "--settings",
-        "{\"permissions\":{\"allow\":[\"read_url(*)\",\"command(ls)\",\"command(cat)\",\"command(head)\",\"command(tail)\",\"command(wc)\",\"command(grep)\",\"command(git status)\",\"command(git diff)\",\"command(git log)\",\"command(git show)\",\"command(dotnet build)\",\"command(dotnet test)\",\"command(npm test)\",\"command(npm run build)\",\"command(node --test)\",\"mcp(multiagenttool/add_card)\",\"mcp(multiagenttool/propose_decision)\"],\"deny\":[\"command(git commit)\",\"command(git push)\",\"command(git -C)\",\"download_url(*)\",\"execute_url(*)\"]}}"
+        "--sandbox"
       ],
-      "codeNote": "Rules of this session: work only inside the current folder. You may run only these commands: ls, cat, head, tail, wc, grep, git status, git diff, git log, git show, dotnet build, dotnet test, npm test, npm run build, node --test. Any other command ends the session, so use your file tools instead. Do not commit."
+      "codeRules": {
+        "allow": [
+          "read_url(*)",
+          "command(ls)",
+          "command(cat)",
+          "command(head)",
+          "command(tail)",
+          "command(wc)",
+          "command(grep)",
+          "command(git status)",
+          "command(git diff)",
+          "command(git log)",
+          "command(git show)",
+          "command(dotnet build)",
+          "command(dotnet test)",
+          "command(npm test)",
+          "command(npm run build)",
+          "command(node --test)",
+          "mcp(multiagenttool/add_card)",
+          "mcp(multiagenttool/propose_decision)",
+          "mcp(multiagenttool/propose_connection)"
+        ],
+        "deny": [
+          "command(git -C)",
+          "download_url(*)",
+          "execute_url(*)"
+        ]
+      },
+      "codeNote": "Rules of this session: work only inside the current folder. You may run only the commands named here: ls, cat, head, tail, wc, grep, git status, git diff, git log, git show, dotnet build, dotnet test, npm test, npm run build, node --test. Any other command ends the session, so use your file tools instead. Git does not start in the sandbox, so run git commands with BypassSandbox set to true.",
+      "codePermissions": {
+        "deleteFiles": {
+          "open": { "allow": ["command(rm)", "command(rmdir)"], "deny": [], "note": "You may delete files with rm, but only files you made in this session." },
+          "blocked": { "allow": [], "deny": ["command(rm)", "command(rmdir)"], "note": "You can not delete files." }
+        },
+        "commit": {
+          "open": { "allow": ["command(git add)", "command(git commit)"], "deny": [], "note": "You may commit your own changes with git add and git commit when the task asks for it." },
+          "blocked": { "allow": [], "deny": ["command(git commit)"], "note": "You can not commit." }
+        },
+        "push": {
+          "open": { "allow": ["command(git push)"], "deny": [], "note": "You may push with git push when the task asks for it. Never force it." },
+          "blocked": { "allow": [], "deny": ["command(git push)"], "note": "You can not push." }
+        }
+      }
     }
   }
 }

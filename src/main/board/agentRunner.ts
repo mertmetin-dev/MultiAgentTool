@@ -58,11 +58,11 @@ export class AgentRunner {
     }
 
     const provider = this.providers[agent.provider]
-    const run = this.reserve(card, folder, provider.supportsServers)
+    const run = this.reserve(card, folder)
     const request: AgentRequest = {
       model: agent.model, kind: card.kind, prompt: preface ? `${preface.text}\n\n${prompt}` : prompt, externalId: previous?.externalId ?? null,
       tools: run.tools, setupFolder: this.folders.getSetupFolder(card.id),
-      permissions: access.permissions, servers: provider.supportsServers ? access.servers : {}
+      ...access
     }
 
     try {
@@ -107,7 +107,7 @@ export class AgentRunner {
     await run.completion.promise
   }
 
-  private reserve({ id: cardId, listId }: CardView, folder: string, canConnect: boolean): Run {
+  private reserve({ id: cardId, listId }: CardView, folder: string): Run {
     if (this.runs.has(cardId)) {
       throw new BoardError('cardRunning')
     }
@@ -121,8 +121,7 @@ export class AgentRunner {
       throw new BoardError('folderBusy')
     }
 
-    const tools = this.tools.grant({ cardId, listId, canConnect })
-    const run: Run = { folder, tools, stopRequested: false, completion: Promise.withResolvers() }
+    const run: Run = { folder, tools: this.tools.grant({ cardId, listId }), stopRequested: false, completion: Promise.withResolvers() }
     this.runs.set(cardId, run)
     return run
   }
@@ -154,6 +153,8 @@ export class AgentRunner {
     run: Run, child: ChildProcess, session: SessionRow, providerName: string, provider: AgentProvider, request: AgentRequest
   ): Promise<void> {
     const steps = new Map<string, StepView>()
+    // File times can be a little less exact.
+    const startedAt = Date.now() - 1000
     let error: string | null = null
 
     try {
@@ -173,6 +174,7 @@ export class AgentRunner {
       }
 
       await closed
+      provider.readServers?.(request, startedAt).forEach((x) => this.apply(session, steps, providerName, x))
       if (child.exitCode !== 0) {
         error ??= (await errorOutput).trim() || `Exit code ${child.exitCode ?? child.signalCode}`
       }

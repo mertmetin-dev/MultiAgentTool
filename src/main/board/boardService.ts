@@ -236,7 +236,8 @@ export class BoardService {
   // General cards only search the web, so they get no servers.
   private getAccess({ kind, listId }: CardView): AgentAccess {
     const list = this.db.getLists().find((x) => x.id === listId)
-    return { servers: list && kind === 'code' ? this.connections.read(list.name) : {}, permissions: this.permissions.read() }
+    const servers = list && kind === 'code' ? this.connections.read(list.name) : {}
+    return { servers, closedTools: this.connections.getClosedTools(servers), permissions: this.permissions.read() }
   }
 
   private getProjectFolder(listId: number | null): string | null {

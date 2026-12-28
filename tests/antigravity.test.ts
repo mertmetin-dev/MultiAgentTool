@@ -1,6 +1,16 @@
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { beforeEach, expect, test } from 'vitest'
-import { AntigravityStreamParser } from '../src/main/agents/antigravity'
-import type { StepUpdate } from '../src/main/agents/provider'
+import options from '../src/main/agents/agents.json'
+import { AntigravityStreamParser, antigravityProvider, readServers } from '../src/main/agents/antigravity'
+import type { AgentRequest, StepUpdate } from '../src/main/agents/provider'
+
+const REQUEST: AgentRequest = {
+  model: 'test', kind: 'code', prompt: 'Task', externalId: null, tools: { url: 'http://127.0.0.1:1/mcp', token: 'secret' }, setupFolder: '/setup',
+  servers: { Unity: { command: 'uvx', args: ['${TRIAL_KEY}'], env: { KEY: '${TRIAL_KEY}', NONE: '${NO_SUCH_KEY}' }, allowedTools: ['save'] } },
+  closedTools: { Unity: ['play'] }, permissions: { deleteFiles: false, commit: true, push: false }
+}
 
 let parser: AntigravityStreamParser
 
@@ -18,7 +28,60 @@ test('text parts belong to the same step', () => {
   expect(second[1]).toEqual({ type: 'tokens', input: 105, output: 12 })
 })
 
-test('a denied tool fails with the reason', () => {
+test('code cards get the open and closed tools and permissions', () => {
+  const read = (request: AgentRequest) => {
+    const list = antigravityProvider.getArguments(request, options.providers.antigravity)
+    expect(list.filter((x) => x === '--settings')).toHaveLength(1)
+    return { prompt: list[list.indexOf('-p') + 1], ...JSON.parse(list[list.indexOf('--settings') + 1]).permissions }
+  }
+
+  const code = read(REQUEST)
+  expect(code.allow).toEqual(expect.arrayContaining(['command(git diff)', 'command(git commit)', 'mcp(Unity/save)']))
+  expect(code.deny).toEqual(expect.arrayContaining(['command(git -C)', 'command(rm)', 'command(git push)', 'mcp(Unity/play)']))
+  expect(code.deny).not.toContain('command(git commit)')
+  expect(code.prompt).toMatch(/^Task\n\nRules[^]*You may commit[^]*Of the MCP server Unity, only these tools are open: save\.$/)
+
+  const general = read({ ...REQUEST, kind: 'general', servers: {}, closedTools: {} })
+  expect(general.prompt).toBe('Task')
+  expect(general.deny).toContain('command(*)')
+  expect(general.allow).not.toContain('command(git commit)')
+})
+
+test('environment variables are filled in for servers', () => {
+  process.env.TRIAL_KEY = 'abc'
+  const { mcpServers } = JSON.parse(antigravityProvider.getSetupFiles!(REQUEST)['.agents/mcp_config.json'])
+  expect(mcpServers.Unity).toEqual({ command: 'uvx', args: ['abc'], env: { KEY: 'abc', NONE: '${NO_SUCH_KEY}' } })
+  expect(Object.keys(mcpServers)).toEqual(['Unity', 'multiagenttool'])
+})
+
+test('servers without new files were not reached', () => {
+  const folder = mkdtempSync(join(tmpdir(), 'multiagenttool-'))
+  const write = (server: string, tool: string, time: number) => {
+    mkdirSync(join(folder, server), { recursive: true })
+    writeFileSync(join(folder, server, tool), '{}')
+    utimesSync(join(folder, server, tool), time, time)
+  }
+  write('Unity', 'save.json', 200)
+  write('Unity', 'removed.json', 50)
+  write('Unity', 'instructions.md', 200)
+  write('Old', 'find.json', 50)
+  expect(readServers(folder, ['Unity', 'Old'], 100_000)).toEqual([])
+
+  write('multiagenttool', 'add_card.json', 200)
+  expect(readServers(folder, ['Unity', 'Old', 'None'], 100_000)).toMatchObject([
+    { type: 'serverTools', server: 'Unity', tools: ['save'] },
+    { type: 'step', kind: 'connection', state: 'failed', title: 'Old' }, { type: 'step', title: 'None' }
+  ])
+  rmSync(folder, { recursive: true })
+})
+
+test('a tool without permission is denied', () => {
+  expect(parser.parse(
+    '{"event":"step_update","step_update":{"step_index":6,"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"rm a"},"error":{"type":"TOOL_ERROR","message":"permission check failed for command"}}}}'))
+    .toMatchObject([{ kind: 'tool', state: 'denied', body: 'rm a' }])
+})
+
+test('a tool that ends with an error fails with the reason', () => {
   expect(parser.parse(
     '{"event":"step_update","step_update":{"step_index":6,"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hi"},"error":{"type":"TOOL_ERROR","message":"Permission denied"}}}}'))
     .toMatchObject([{ kind: 'tool', state: 'failed', body: 'echo hi', output: 'Permission denied' }])

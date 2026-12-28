@@ -48,6 +48,13 @@ export class Connections {
     }))
   }
 
+  // Only the tools an agent reported before are known.
+  getClosedTools(servers: Record<string, McpServer>): Record<string, string[]> {
+    const known = this.loadTools()
+    return Object.fromEntries(Object.entries(servers).map(([name, { allowedTools }]) =>
+      [name, getList(known, name).map(String).filter((x) => !allowedTools.includes(x))]))
+  }
+
   // Returns null when the file can not be read.
   describe(): ServerSettings[] | null {
     try {
@@ -83,7 +90,7 @@ export class Connections {
   }
 
   rememberTools(name: string, tools: string[]): void {
-    const names = tools.filter((x) => NAME.test(x))
+    const names = tools.filter((x) => NAME.test(x)).sort()
     const known = this.loadTools()
     if (names.length > 0 && getList(known, name).join() !== names.join()) {
       replaceFile(this.toolsFile, { ...known, [name]: names })

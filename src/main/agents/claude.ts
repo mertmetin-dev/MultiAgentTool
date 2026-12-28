@@ -1,7 +1,7 @@
-import type { McpServer, Permissions } from '../../shared/types'
+import type { McpServer } from '../../shared/types'
 import { get, getList, getNumber, getText, isObject, toReadableText } from './json'
-import type { ProviderOptions } from './options'
-import { type AgentProvider, type AgentRequest, type AgentStreamParser, type AgentUpdate, TOOL_SERVER } from './provider'
+import { type AgentProvider, type AgentStreamParser, type AgentUpdate, TOOL_SERVER } from './provider'
+import { addRules, getPermissionRules } from './rules'
 
 const AGENT_TOOLS = ['Agent', 'Task']
 const TOKEN_VARIABLE = 'MULTIAGENTTOOL_TOKEN'
@@ -9,7 +9,6 @@ const UNREACHABLE = ['failed', 'needs-auth']
 
 // Runs the installed Claude Code command. The tool signs in on its own; this app never reads its login.
 export const claudeProvider: AgentProvider = {
-  supportsServers: true,
   getArguments: (request, options) => [
     '-p', '--model', request.model, '--output-format', 'stream-json', '--verbose',
     '--forward-subagent-text', '--strict-mcp-config',
@@ -21,12 +20,15 @@ export const claudeProvider: AgentProvider = {
       }
     }),
     ...(request.kind === 'code' ? options.codeArgs : options.generalArgs),
-    ...getPermissionRules(request, options).flatMap((x) => x.args),
+    ...getPermissionRules(request, options).flatMap(({ allow, deny }) => [
+      ...(allow.length > 0 ? ['--allowedTools', allow.join(',')] : []),
+      ...(deny.length > 0 ? ['--disallowedTools', deny.join(',')] : [])
+    ]),
     ...getServerPermissions(request.servers),
     ...(request.externalId === null ? [] : ['--resume', request.externalId])
   ],
   getEnvironment: (request) => ({ [TOKEN_VARIABLE]: request.tools.token }),
-  getInput: (request, options) => [request.prompt, ...getRules(request, options)].join('\n\n'),
+  getInput: addRules,
   createParser: () => new ClaudeStreamParser()
 }
 
@@ -106,22 +108,6 @@ export class ClaudeStreamParser implements AgentStreamParser {
 
 function toConfig({ allowedTools: _, ...server }: McpServer): object {
   return { type: server.url ? 'http' : 'stdio', ...server }
-}
-
-// Tells the agent what it may do, so it does not lose time with calls that are refused.
-// Sent with every message, because the servers can change between two messages.
-function getRules(request: AgentRequest, options: ProviderOptions): string[] {
-  const notes = getPermissionRules(request, options).map((x) => x.note)
-  return request.kind === 'code' && options.codeNote
-    ? [[options.codeNote, ...notes, ...Object.entries(request.servers).map(([name, { allowedTools }]) =>
-        `Of the MCP server ${name}, only these tools are open: ${allowedTools.join(', ') || 'none'}.`)].join(' ')]
-    : []
-}
-
-function getPermissionRules({ kind, permissions }: AgentRequest, { codePermissions }: ProviderOptions) {
-  return kind === 'code' && codePermissions
-    ? Object.entries(codePermissions).map(([name, rules]) => (permissions[name as keyof Permissions] ? rules.open : rules.blocked))
-    : []
 }
 
 // Adds to the tools allowed in agents.json. Every other tool of the servers is refused.

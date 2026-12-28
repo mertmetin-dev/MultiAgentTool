@@ -27,8 +27,6 @@ export interface Board {
 interface Owner {
   cardId: number
   listId: number | null
-  // Whether the agent can use the MCP servers of a project.
-  canConnect: boolean
 }
 
 // What an agent needs to reach the tools. The token only works while the agent runs.
@@ -116,11 +114,7 @@ export class BoardTools {
       case 'ping':
         return {}
       case 'tools/list':
-        return {
-          tools: [
-            this.describeAddCard(), describeProposeDecision(), ...(owner.canConnect ? [this.describeProposeConnection()] : [])
-          ]
-        }
+        return { tools: [this.describeAddCard(), describeProposeDecision(), this.describeProposeConnection()] }
       case 'tools/call':
         return this.call(getText(params, 'name'), get(params, 'arguments'), owner)
       default:
@@ -135,7 +129,7 @@ export class BoardTools {
       case 'propose_decision':
         return this.proposeDecision(input, owner)
       case 'propose_connection':
-        return owner.canConnect ? this.proposeConnection(input, owner) : undefined
+        return this.proposeConnection(input, owner)
       default:
         return undefined
     }
