@@ -1,7 +1,9 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import type { CardInput, CardView, ConnectionProposal, Decision, SessionHistory, SessionState, SessionView, StepView } from '../../shared/types'
 
-const SCHEMA_VERSION = 7
+const SCHEMA_VERSION = 8
+
+const CARD_FIELDS = 'id, title, description, kind, folder, listId, position, orchestrates, doneAt, archivedAt'
 
 const CARD_COLUMNS = `(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -34,6 +36,11 @@ const UPGRADE_FROM_5 = 'ALTER TABLE decisions ADD COLUMN connection TEXT;'
 
 // The list whose orchestrator the card is. Null for every other card.
 const UPGRADE_FROM_6 = 'ALTER TABLE cards ADD COLUMN orchestrates INTEGER REFERENCES lists (id);'
+
+const UPGRADE_FROM_7 = `
+  ALTER TABLE cards ADD COLUMN doneAt TEXT;
+  ALTER TABLE cards ADD COLUMN archivedAt TEXT;
+`
 
 const SCHEMA = `
   CREATE TABLE lists (
@@ -78,6 +85,7 @@ const SCHEMA = `
   ${DECISIONS}
   ${UPGRADE_FROM_5}
   ${UPGRADE_FROM_6}
+  ${UPGRADE_FROM_7}
 `
 
 // Version 1 required a list for every card. SQLite can only change that by copying the table.
@@ -102,7 +110,7 @@ const UPGRADE_FROM_3 = `
 `
 
 // The step at index 0 upgrades version 1, and so on.
-const UPGRADES = [UPGRADE_FROM_1, UPGRADE_FROM_2, UPGRADE_FROM_3, DECISIONS, UPGRADE_FROM_5, UPGRADE_FROM_6]
+const UPGRADES = [UPGRADE_FROM_1, UPGRADE_FROM_2, UPGRADE_FROM_3, DECISIONS, UPGRADE_FROM_5, UPGRADE_FROM_6, UPGRADE_FROM_7]
 
 export interface SessionRow extends Omit<SessionView, 'canContinue'> {
   externalId: string | null
@@ -185,13 +193,13 @@ export class Database {
 
   getCards(): CardView[] {
     return this.all<CardRow>(
-      'SELECT id, title, description, kind, folder, listId, position, orchestrates FROM cards ORDER BY position'
+      `SELECT ${CARD_FIELDS} FROM cards ORDER BY position`
     ).map((x) => this.toCardView(x))
   }
 
   findCard(id: number): CardView | undefined {
     const card = this.all<CardRow>(
-      'SELECT id, title, description, kind, folder, listId, position, orchestrates FROM cards WHERE id = ?', id
+      `SELECT ${CARD_FIELDS} FROM cards WHERE id = ?`, id
     )[0]
     return card && this.toCardView(card)
   }
@@ -199,7 +207,7 @@ export class Database {
   addCard(listId: number | null, input: CardInput, orchestrates: number | null = null): number {
     return this.run(
       `INSERT INTO cards (title, description, kind, folder, listId, orchestrates, position, createdAt)
-       VALUES (?, ?, ?, ?, ?, ?, (SELECT coalesce(max(position), -1) + 1 FROM cards WHERE listId = ?), ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, (SELECT coalesce(max(position), -1) + 1 FROM cards WHERE listId = ? AND archivedAt IS NULL), ?)`,
       input.title, input.description, input.kind, input.folder, listId, orchestrates, listId, now()
     )
   }
@@ -217,15 +225,35 @@ export class Database {
     this.run('DELETE FROM cards WHERE id = ?', id)
   }
 
+  setDone(id: number, isDone: boolean): void {
+    this.run('UPDATE cards SET doneAt = ? WHERE id = ?', isDone ? now() : null, id)
+  }
+
+  // Archived cards have no place in the list. One that comes back goes to the end.
+  setArchived(id: number, listId: number, isArchived: boolean): void {
+    this.transaction(() => {
+      this.run('UPDATE cards SET archivedAt = ? WHERE id = ?', isArchived ? now() : null, id)
+      const ids = this.getCardIds(listId, id)
+      this.numberCards(listId, isArchived ? ids : [...ids, id])
+    })
+  }
+
   // Puts the card at the given place and numbers the list again.
   placeCard(id: number, listId: number, index: number): void {
     this.transaction(() => {
-      const ids = this.all<{ id: number }>(
-        'SELECT id FROM cards WHERE listId = ? AND id <> ? ORDER BY position', listId, id).map((x) => x.id)
+      const ids = this.getCardIds(listId, id)
       ids.splice(Math.max(0, index), 0, id)
-      ids.forEach((cardId, position) =>
-        this.run('UPDATE cards SET listId = ?, position = ? WHERE id = ?', listId, position, cardId))
+      this.numberCards(listId, ids)
     })
+  }
+
+  private getCardIds(listId: number, except: number): number[] {
+    return this.all<{ id: number }>(
+      'SELECT id FROM cards WHERE listId = ? AND id <> ? AND archivedAt IS NULL ORDER BY position', listId, except).map((x) => x.id)
+  }
+
+  private numberCards(listId: number, ids: number[]): void {
+    ids.forEach((id, position) => this.run('UPDATE cards SET listId = ?, position = ? WHERE id = ?', listId, position, id))
   }
 
   getLatestSession(cardId: number): SessionRow | undefined {

@@ -169,7 +169,7 @@ test('a board of version 1 keeps its cards and sessions', () => {
   old.close()
 
   const upgraded = new Database(file)
-  expect(upgraded.getCards()).toMatchObject([{ id: 1, title: 'Kept', session: { state: 'finished' } }])
+  expect(upgraded.getCards()).toMatchObject([{ id: 1, title: 'Kept', doneAt: null, archivedAt: null, session: { state: 'finished' } }])
   // The first lists of that version go, unless there are cards in them.
   expect(upgraded.getLists().map((x) => x.name)).toEqual(['Yapılacaklar', 'Universal'])
   // The number of a deleted card is not used again.
@@ -537,6 +537,59 @@ test('moving a card starts nothing', () => {
   board.move(card.id, second.id, 0)
   expect(find(card.id)).toMatchObject({ listId: second.id, position: 0 })
   expect(board.getSessions(card.id)).toEqual([])
+})
+
+test('done cards can be archived and come back with their sessions', async () => {
+  const [a, b, c] = ['A', 'B', 'C'].map(create)
+  const getShown = () => events.reduce((state, event) => boardReducer(state, { type: 'event', event }), { ...emptyBoard, isLoaded: true }).order[todo()]
+  await board.start(a.id, 'quick')
+  await waitForEnd(a.id)
+  // Only the user decides that a card is done.
+  expect(find(a.id).doneAt).toBeNull()
+
+  board.setDone(a.id, true)
+  board.setDone(b.id, true)
+  board.setDone(b.id, false)
+  board.archiveDone(todo())
+  expect(board.getCards().map((x) => [x.title, x.doneAt !== null, x.archivedAt !== null])).toEqual(
+    expect.arrayContaining([['A', true, true], ['B', false, false], ['C', false, false]]))
+  // The others move up, also on the screen.
+  board.update(b.id, { title: 'B2', description: '', kind: 'general', folder: null })
+  expect(getShown()).toEqual([b.id, c.id])
+  board.move(c.id, todo(), 0)
+  expect(getShown()).toEqual([c.id, b.id])
+
+  await refused('cardArchived', () => board.start(a.id, 'quick'))
+  await refused('cardArchived', () => board.reply(a.id, 'More'))
+  await refused('cardArchived', () => board.move(a.id, second(), 0))
+  for (const card of [b, c]) {
+    board.remove(card.id)
+  }
+  await refused('listNotEmpty', () => board.removeList(todo()))
+
+  const last = create('D')
+  board.setArchived(a.id, false)
+  expect(getShown()).toEqual([last.id, a.id])
+  expect(board.getSessions(a.id)).toHaveLength(1)
+  expect(find(a.id)).toMatchObject({ archivedAt: null, doneAt: expect.any(String) })
+  // There is something left to do.
+  await board.start(a.id, 'slow')
+  expect(find(a.id).doneAt).toBeNull()
+  await refused('cardRunning', () => board.setDone(a.id, true))
+  await refused('cardRunning', () => board.setArchived(a.id, true))
+})
+
+test('a board of version 7 keeps its cards', () => {
+  const file = join(root, 'seven.db')
+  new Database(file).close()
+  const old = new DatabaseSync(file)
+  old.exec(`ALTER TABLE cards DROP COLUMN doneAt; ALTER TABLE cards DROP COLUMN archivedAt;
+    INSERT INTO cards (title, description, kind, position, createdAt) VALUES ('Kept', '', 'general', 0, ''); PRAGMA user_version = 7;`)
+  old.close()
+
+  const upgraded = new Database(file)
+  expect(upgraded.getCards()).toMatchObject([{ title: 'Kept', doneAt: null, archivedAt: null }])
+  upgraded.close()
 })
 
 test('lists can be added, renamed, moved and removed', async () => {

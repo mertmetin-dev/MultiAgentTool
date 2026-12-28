@@ -1,4 +1,4 @@
-import { BookOpen, Trash2 } from 'lucide-react'
+import { Archive, ArrowLeft, BookOpen, Trash2 } from 'lucide-react'
 import { type DragEvent, useState } from 'react'
 import type { BoardList, CardView, Orchestration } from '../../shared/types'
 import { AddBox } from './AddBox'
@@ -20,6 +20,12 @@ interface ListProps {
 
 export function List({ list, cards, currentSteps, orchestrations, allCards, selectedId, dragged, onDrag, actions }: ListProps) {
   const [isDropTarget, setIsDropTarget] = useState(false)
+  const [isArchiveOpen, setIsArchiveOpen] = useState(false)
+  // The latest first.
+  const archived = Object.values(allCards)
+    .filter((x) => x.listId === list.id && x.archivedAt !== null)
+    .sort((a, b) => b.archivedAt!.localeCompare(a.archivedAt!))
+  const doneCount = cards.filter((x) => x.doneAt !== null).length
   const { source, projectFolder } = list.context
   const isDragged = dragged?.type === 'list' && dragged.id === list.id
 
@@ -42,7 +48,7 @@ export function List({ list, cards, currentSteps, orchestrations, allCards, sele
     if (dragged?.type === 'card') {
       event.preventDefault()
       onDrag(null)
-      void actions.move(dragged.id, list.id, findCardIndex(event))
+      void actions.move(dragged.id, list.id, isArchiveOpen ? cards.length : findCardIndex(event))
     }
   }
 
@@ -57,8 +63,8 @@ export function List({ list, cards, currentSteps, orchestrations, allCards, sele
           onDragEnd={() => onDrag(null)}
         >
           <ListName name={list.name} onRename={(name) => actions.renameList(list.id, name)} />
-          {cards.length > 0
-            ? <span className="count">{cards.length}</span>
+          {cards.length + archived.length > 0
+            ? <span className="count">{isArchiveOpen ? `Arşiv · ${archived.length}` : cards.length}</span>
             : (
               <button className="plain round" onClick={() => void actions.removeList(list.id)} aria-label="Listeyi sil" title="Listeyi sil">
                 <Trash2 size={14} />
@@ -72,7 +78,8 @@ export function List({ list, cards, currentSteps, orchestrations, allCards, sele
         </p>
 
         <div className="cards">
-          {cards.map((card) => (
+          {isArchiveOpen && archived.length === 0 && <p className="muted emptyArchive">Arşivde kart yok.</p>}
+          {(isArchiveOpen ? archived : cards).map((card) => (
             <Card
               key={card.id}
               card={card}
@@ -82,14 +89,32 @@ export function List({ list, cards, currentSteps, orchestrations, allCards, sele
               cards={allCards}
               isSelected={card.id === selectedId}
               isDragged={dragged?.type === 'card' && dragged.id === card.id}
-              onDragStart={(x) => startDrag(x, card.title, () => onDrag({ type: 'card', id: card.id }))}
+              onDragStart={isArchiveOpen ? undefined : (x) => startDrag(x, card.title, () => onDrag({ type: 'card', id: card.id }))}
               onDragEnd={() => onDrag(null)}
               onSelect={() => void actions.select(card.id)}
+              onDone={(isDone) => void actions.setDone(card.id, isDone)}
+              onArchive={(isArchived) => void actions.setArchived(card.id, isArchived)}
             />
           ))}
         </div>
 
-        <AddBox label="Kart ekle" placeholder="Ne yapılacak?" onAdd={(title) => actions.addCard(list.id, title)} />
+        {isArchiveOpen
+          ? <button className="plain addButton" onClick={() => setIsArchiveOpen(false)}><ArrowLeft size={15} />Listeye dön</button>
+          : (
+            <>
+              <AddBox label="Kart ekle" placeholder="Ne yapılacak?" onAdd={(title) => actions.addCard(list.id, title)} />
+              {doneCount > 0 && (
+                <button className="plain addButton" onClick={() => void actions.archiveDone(list.id)}>
+                  <Archive size={15} />{`Yapılanları arşivle (${doneCount})`}
+                </button>
+              )}
+              {archived.length > 0 && (
+                <button className="plain addButton" onClick={() => setIsArchiveOpen(true)}>
+                  <Archive size={15} />Arşiv<span className="count">{archived.length}</span>
+                </button>
+              )}
+            </>
+          )}
       </section>
     </div>
   )

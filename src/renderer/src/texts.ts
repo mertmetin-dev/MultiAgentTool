@@ -5,7 +5,7 @@ const ERRORS: Record<BoardErrorCode, string> = {
   folderNotFound: 'Kod kartı için geçerli bir proje klasörü seç.',
   invalidList: 'Liste adı boş olamaz.',
   unknownList: 'Bu liste artık yok.',
-  listNotEmpty: 'Listede kart var. Önce kartları taşı ya da sil.',
+  listNotEmpty: 'Listede ya da arşivinde kart var. Önce kartları taşı ya da sil.',
   unknownAgent: 'Bu ajan artık ayarlarda yok.',
   contextTooLarge: 'Projenin notları çok büyük (en fazla 400 bin karakter).',
   noProject: 'Projenin klasörü bulunamadı, karar kaydedilmedi.',
@@ -13,6 +13,7 @@ const ERRORS: Record<BoardErrorCode, string> = {
   cardRunning: 'Ajan bu kartta çalışıyor. Önce durdur ya da bitmesini bekle.',
   cardNotRunning: 'Bu kartta çalışan bir ajan yok.',
   cardWithOrchestrator: "Bu kart orchestrator'de. Önce kartı açıp geri al.",
+  cardArchived: 'Kart arşivde. Önce arşivden çıkar.',
   noProjectFolder: "Orchestrator için listenin adı bir proje olmalı ve notlarında kod klasörü yazmalı.",
   tooManyRunning: 'Aynı anda çalışabilecek ajan sayısına ulaşıldı. Birinin bitmesini bekle.',
   folderBusy: 'Bu klasörde başka bir ajan çalışıyor.',
@@ -135,7 +136,11 @@ export function formatDetails(session: SessionView, now: number): string {
 }
 
 export function formatStart(session: SessionView): string {
-  const date = new Date(session.startedAt)
+  return formatTime(session.startedAt)
+}
+
+export function formatTime(time: string): string {
+  const date = new Date(time)
   const pad = (value: number) => String(value).padStart(2, '0')
   return `${pad(date.getDate())}.${pad(date.getMonth() + 1)}. ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }

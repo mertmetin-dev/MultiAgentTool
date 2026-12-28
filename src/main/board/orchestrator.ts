@@ -217,6 +217,13 @@ export class Orchestrator implements OrchestratorTools {
     }
   }
 
+  // The user marked the card as done, so a failure needs no decision any more.
+  acceptFailed(cardId: number): void {
+    if (this.findTask(cardId)?.task.state === 'failed') {
+      this.release(cardId)
+    }
+  }
+
   describeTools(): object[] {
     const task = { type: 'integer', description: 'Number of the task' }
     const text = (description: string) => ({ type: 'string', description })
@@ -327,6 +334,10 @@ export class Orchestrator implements OrchestratorTools {
   private continue(project: Project, task: Task, message: string): string {
     if (!['done', 'failed'].includes(task.state) || !this.db.getLatestSession(task.cardId)?.externalId || this.runner.isRunning(task.cardId)) {
       throw new Refusal('Only a task that has ended can be continued.')
+    }
+
+    if (this.db.findCard(task.cardId)!.archivedAt !== null) {
+      throw new Refusal('The user archived this task. Leave it.')
     }
 
     if (task.isContinued || !message) {

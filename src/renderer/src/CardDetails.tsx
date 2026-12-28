@@ -28,6 +28,8 @@ export function CardDetails({ card, selection, orchestrations, projects, project
   const isQueued = task === 'new' || task === 'waiting'
   // Nothing can be changed while an agent or an orchestrator has the card.
   const isLocked = isRunning || isQueued || ownOrchestration !== undefined
+  const isArchived = card.archivedAt !== null
+  const isReadOnly = isLocked || isArchived
 
   async function send() {
     if (reply.trim() && (await actions.reply(card.id, reply))) {
@@ -41,7 +43,7 @@ export function CardDetails({ card, selection, orchestrations, projects, project
         <textarea
           className="title"
           value={edits.title}
-          readOnly={isLocked}
+          readOnly={isReadOnly}
           rows={1}
           aria-label="Başlık"
           onChange={(x) => actions.edit({ title: x.target.value })}
@@ -71,7 +73,7 @@ export function CardDetails({ card, selection, orchestrations, projects, project
             <textarea
               className="description"
               value={edits.description}
-              readOnly={isLocked}
+              readOnly={isReadOnly}
               placeholder="Ajana gidecek ayrıntılar"
               aria-label="Görev"
               onChange={(x) => actions.edit({ description: x.target.value })}
@@ -81,7 +83,7 @@ export function CardDetails({ card, selection, orchestrations, projects, project
               folder={edits.folder}
               projects={projects}
               projectFolder={projectFolder}
-              isDisabled={isLocked}
+              isDisabled={isReadOnly}
               onChange={actions.edit}
               onPickFolder={actions.pickFolder}
             />
@@ -90,7 +92,17 @@ export function CardDetails({ card, selection, orchestrations, projects, project
 
         {!isLocked && (
           <div className="buttons">
-            <button className="soft" onClick={() => void actions.save()}>Kaydet</button>
+            {!isArchived && <button className="soft" onClick={() => void actions.save()}>Kaydet</button>}
+            {!isArchived && card.listId !== null && (
+              <button className="soft" onClick={() => void actions.setDone(card.id, card.doneAt === null)}>
+                {card.doneAt === null ? 'Yapıldı' : 'Yapılmadı'}
+              </button>
+            )}
+            {card.doneAt !== null && (
+              <button className="soft" onClick={() => void actions.setArchived(card.id, !isArchived)}>
+                {isArchived ? 'Arşivden çıkar' : 'Arşivle'}
+              </button>
+            )}
             <DeleteButton onDelete={() => void actions.remove(card.id)} />
           </div>
         )}
@@ -112,7 +124,7 @@ export function CardDetails({ card, selection, orchestrations, projects, project
           </button>
         </div>
       )}
-      {!isRunning && !isQueued && !ownOrchestration?.isBusy && session?.canContinue && (
+      {!isRunning && !isQueued && !isArchived && !ownOrchestration?.isBusy && session?.canContinue && (
         <div className="detailsFooter reply">
           <textarea
             value={reply}

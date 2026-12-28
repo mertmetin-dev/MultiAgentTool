@@ -10,6 +10,9 @@ export interface BoardActions {
   removeList(listId: number): Promise<boolean>
   addCard(listId: number, title: string): Promise<boolean>
   move(cardId: number, listId: number, index: number): Promise<void>
+  setDone(cardId: number, isDone: boolean): Promise<void>
+  setArchived(cardId: number, isArchived: boolean): Promise<void>
+  archiveDone(listId: number): Promise<void>
   start(cardId: number, agentId: string, note: string): Promise<boolean>
   orchestrate(cardId: number, note: string): Promise<boolean>
   // Starts a session without a card on the board and opens it.
@@ -107,6 +110,21 @@ export function useBoard(): { state: BoardState; message: string; actions: Board
       // The board answers with the saved card, which would replace unsaved changes.
       if (await saveIfOpen(cardId)) {
         await request(window.board.move(cardId, listId, index))
+      }
+    },
+    setDone: async (cardId, isDone) => {
+      if (await saveIfOpen(cardId)) {
+        await request(window.board.setDone(cardId, isDone))
+      }
+    },
+    setArchived: async (cardId, isArchived) => {
+      if (await saveIfOpen(cardId)) {
+        await request(window.board.setArchived(cardId, isArchived))
+      }
+    },
+    archiveDone: async (listId) => {
+      if (await save()) {
+        await request(window.board.archiveDone(listId))
       }
     },
     // The agent should get what is written in the open card, not the version saved before.

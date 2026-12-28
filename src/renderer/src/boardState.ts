@@ -173,7 +173,8 @@ function applyEvent(state: BoardState, event: BoardEvent): BoardState {
 function placeCard(state: BoardState, card: CardView): BoardState {
   const cards = { ...state.cards, [card.id]: card }
   const order = withoutCard(state.order, card.id)
-  if (card.listId === null) {
+  // Archived cards are not part of the list.
+  if (card.listId === null || card.archivedAt !== null) {
     return { ...state, cards, order }
   }
 

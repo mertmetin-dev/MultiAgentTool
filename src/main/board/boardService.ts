@@ -99,6 +99,7 @@ export class BoardService {
   update(id: number, input: CardInput): void {
     const card = this.db.findCard(id)
     if (card) {
+      ensureOnBoard(card)
       this.ensureIdle(id)
       this.db.updateCard(id, checkInput(input, this.getProjectFolder(getListId(card))))
       this.publishCard(id)
@@ -116,6 +117,7 @@ export class BoardService {
     this.ensureListExists(listId)
     const card = this.db.findCard(id)
     if (card) {
+      ensureOnBoard(card)
       // It would be worked on in another project than the one it was planned for.
       if (card.listId !== listId && this.orchestrator.holds(id)) {
         throw new BoardError('cardWithOrchestrator')
@@ -126,6 +128,40 @@ export class BoardService {
     }
   }
 
+  // Only called when the user does it. An agent that has finished does not mean that the task is done.
+  setDone(id: number, isDone: boolean): void {
+    const card = this.db.findCard(id)
+    if (card) {
+      ensureOnBoard(card)
+      this.ensureIdle(id)
+      this.db.setDone(id, isDone)
+      this.orchestrator.acceptFailed(id)
+      this.publishCard(id)
+    }
+  }
+
+  setArchived(id: number, isArchived: boolean): void {
+    const card = this.db.findCard(id)
+    if (!card || card.listId === null || isArchived === (card.archivedAt !== null)) {
+      return
+    }
+
+    if (isArchived && card.doneAt === null) {
+      this.setDone(id, true)
+    }
+
+    this.ensureIdle(id)
+    this.db.setArchived(id, card.listId, isArchived)
+    this.publishCard(id)
+  }
+
+  // Leaves out cards that are being worked on again.
+  archiveDone(listId: number): void {
+    this.db.getCards()
+      .filter((x) => x.listId === listId && x.doneAt !== null && !this.runner.isRunning(x.id) && !this.orchestrator.holds(x.id))
+      .forEach((x) => this.setArchived(x.id, true))
+  }
+
   // Starts a new session for a card. Only called when the user sends it to an agent, with a note for this session.
   async start(id: number, agentId: string, note = ''): Promise<void> {
     const card = this.db.findCard(id)
@@ -134,6 +170,7 @@ export class BoardService {
     }
 
     const agent = this.findAgent(agentId)
+    ensureOnBoard(card)
     this.ensureIdle(id)
     await this.launch(card, agent, buildPrompt(card, note), null)
     // The card has a session of its own now.
@@ -147,6 +184,7 @@ export class BoardService {
       return
     }
 
+    ensureOnBoard(card)
     this.ensureIdle(id)
     if (card.listId === null || resolveProject(this.getProjectFolder(card.listId)) === null) {
       throw new BoardError('noProjectFolder')
@@ -181,6 +219,7 @@ export class BoardService {
       throw new BoardError('invalidCard')
     }
 
+    ensureOnBoard(card)
     if (card.orchestrates !== null) {
       return this.orchestrator.reply(card.orchestrates, text.trim())
     }
@@ -299,6 +338,11 @@ export class BoardService {
       this.withFolder(card), agent, prompt, previous, text ? { source: notes?.source ?? '', text } : null, this.getAccess(card, options),
       options.orchestratorTools !== undefined || this.orchestrator.isTask(card.id))
     this.db.markReported(answers)
+    // A new session means that there is something left to do.
+    if (card.doneAt !== null && !previous) {
+      this.db.setDone(card.id, false)
+      this.publishCard(card.id)
+    }
   }
 
   private getOrchestratorSettings(): OrchestratorSettings {
@@ -370,6 +414,12 @@ export class BoardService {
     const card = this.db.findCard(id)!
     this.publish({ type: 'card', card })
     return card
+  }
+}
+
+function ensureOnBoard({ archivedAt }: CardView): void {
+  if (archivedAt !== null) {
+    throw new BoardError('cardArchived')
   }
 }
 

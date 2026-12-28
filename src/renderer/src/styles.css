@@ -334,6 +334,36 @@ input.listName {
   opacity: 0.4;
 }
 
+.cardTitle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.cardTitle p {
+  flex: 1;
+  min-width: 0;
+}
+
+.mark {
+  flex: none;
+  margin: -2px;
+  padding: 4px;
+}
+
+.card.done .cardTitle p {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.card.done .mark:first-child {
+  color: var(--good);
+}
+
+.emptyArchive {
+  padding: 8px;
+}
+
 .folder,
 .statusLine {
   display: flex;

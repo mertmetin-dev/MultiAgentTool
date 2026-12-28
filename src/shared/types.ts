@@ -90,6 +90,9 @@ export interface CardView extends CardInput {
   position: number
   // The list whose orchestrator this is. Null for every other card.
   orchestrates: number | null
+  // When the user marked it as done, and when it left the list for the archive. Null when that did not happen.
+  doneAt: string | null
+  archivedAt: string | null
   // The latest session of the card.
   session: SessionView | null
   // Decisions that wait for an answer of the user.
@@ -225,6 +228,7 @@ export type BoardErrorCode =
   | 'cardRunning'
   | 'cardNotRunning'
   | 'cardWithOrchestrator'
+  | 'cardArchived'
   | 'noProjectFolder'
   | 'tooManyRunning'
   | 'folderBusy'
@@ -247,6 +251,11 @@ export interface BoardApi {
   update(cardId: number, input: CardInput): Promise<Result<void>>
   remove(cardId: number): Promise<Result<void>>
   move(cardId: number, listId: number, index: number): Promise<Result<void>>
+  setDone(cardId: number, isDone: boolean): Promise<Result<void>>
+  // An archived card is done and out of the way, but keeps its sessions. It comes back to the end of its list.
+  setArchived(cardId: number, isArchived: boolean): Promise<Result<void>>
+  // Archives every card of the list that is done.
+  archiveDone(listId: number): Promise<Result<void>>
   // The agent gets the note after the text of the card. It can be empty.
   start(cardId: number, agentId: string, note: string): Promise<Result<void>>
   // Gives the card to the orchestrator of its project, which chooses an agent for it and starts it.

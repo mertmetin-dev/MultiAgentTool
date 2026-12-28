@@ -1,7 +1,7 @@
-import { Folder } from 'lucide-react'
-import { type DragEvent, useEffect, useState } from 'react'
+import { Archive, ArchiveRestore, Circle, CircleCheck, Folder } from 'lucide-react'
+import { type DragEvent, type ReactNode, useEffect, useState } from 'react'
 import type { CardView, Orchestration, SessionView } from '../../shared/types'
-import { findTask, folderName, formatDetails, getStatus } from './texts'
+import { findTask, folderName, formatDetails, formatTime, getStatus } from './texts'
 
 interface CardProps {
   card: CardView
@@ -17,28 +17,49 @@ interface CardProps {
   onDragStart?(event: DragEvent): void
   onDragEnd?(): void
   onSelect(): void
+  // Only cards in their list, or in its archive, can be marked and archived.
+  onDone?(isDone: boolean): void
+  onArchive?(isArchived: boolean): void
 }
 
 export function Card({
-  card, projectFolder, currentStep, orchestrations, cards, isSelected, isDragged, onDragStart, onDragEnd, onSelect
+  card, projectFolder, currentStep, orchestrations, cards, isSelected, isDragged, onDragStart, onDragEnd, onSelect,
+  onDone, onArchive
 }: CardProps) {
   const { session } = card
   const status = getStatus(card, orchestrations)
   const isRunning = session?.state === 'running'
+  const isDone = card.doneAt !== null
+  const isArchived = card.archivedAt !== null
+  // An agent or an orchestrator has the card.
+  const isBusy = isRunning || status?.look === 'queued'
   const waitsFor = (findTask(orchestrations, card.id)?.waitsFor ?? []).map((x) => cards[x]?.title).filter(Boolean)
 
   return (
     <article
-      className={`card${isSelected ? ' selected' : ''}${isDragged ? ' dragged' : ''}`}
+      className={`card${isSelected ? ' selected' : ''}${isDragged ? ' dragged' : ''}${isDone && !isArchived ? ' done' : ''}`}
       role="button"
       tabIndex={0}
       draggable={onDragStart !== undefined}
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
       onClick={onSelect}
-      onKeyDown={(x) => x.key === 'Enter' && onSelect()}
+      onKeyDown={(x) => x.key === 'Enter' && x.target === x.currentTarget && onSelect()}
     >
-      <p>{card.title}</p>
+      <div className="cardTitle">
+        {onDone && !isArchived && !isBusy && (
+          <CardButton label={isDone ? 'Yapılmadı olarak işaretle' : 'Yapıldı olarak işaretle'} onClick={() => onDone(!isDone)}>
+            {isDone ? <CircleCheck size={17} /> : <Circle size={17} />}
+          </CardButton>
+        )}
+        <p>{card.title}</p>
+        {onArchive && isDone && !isBusy && (
+          <CardButton label={isArchived ? 'Arşivden çıkar' : 'Arşivle'} onClick={() => onArchive(!isArchived)}>
+            {isArchived ? <ArchiveRestore size={16} /> : <Archive size={16} />}
+          </CardButton>
+        )}
+      </div>
+      {card.archivedAt && <p className="muted">{`Arşivlendi: ${formatTime(card.archivedAt)}`}</p>}
       {card.kind === 'code' && <p className="muted folder"><Folder size={14} />{folderName(card.folder ?? projectFolder)}</p>}
       {status && (
         <>
@@ -55,6 +76,23 @@ export function Card({
         </>
       )}
     </article>
+  )
+}
+
+// The card itself reacts to a click as well.
+function CardButton({ label, onClick, children }: { label: string; onClick(): void; children: ReactNode }) {
+  return (
+    <button
+      className="plain mark"
+      aria-label={label}
+      title={label}
+      onClick={(x) => {
+        x.stopPropagation()
+        onClick()
+      }}
+    >
+      {children}
+    </button>
   )
 }
 
