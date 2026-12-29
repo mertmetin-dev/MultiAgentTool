@@ -7,9 +7,9 @@ import { AntigravityStreamParser, antigravityProvider, readServers } from '../sr
 import type { AgentRequest, StepUpdate } from '../src/main/agents/provider'
 
 const REQUEST: AgentRequest = {
-  model: 'test', kind: 'code', prompt: 'Task', externalId: null, tools: { url: 'http://127.0.0.1:1/mcp', token: 'secret' }, setupFolder: '/setup',
+  model: 'test', prompt: 'Task', externalId: null, tools: { url: 'http://127.0.0.1:1/mcp', token: 'secret' }, setupFolder: '/setup',
   servers: { Unity: { command: 'uvx', args: ['${TRIAL_KEY}'], env: { KEY: '${TRIAL_KEY}', NONE: '${NO_SUCH_KEY}' }, allowedTools: ['save'] } },
-  folder: '/project', writable: null, canBuild: false, orchestratorTools: [], closedTools: { Unity: ['play'] }, permissions: { deleteFiles: false, commit: true, push: false }
+  folder: '/project', writable: null, canBuild: false, orchestratorTools: [], closedTools: { Unity: ['play'] }, permissions: { deleteFiles: false, commit: true, push: false, publishArtifacts: false }
 }
 
 let parser: AntigravityStreamParser
@@ -28,7 +28,7 @@ test('text parts belong to the same step', () => {
   expect(second[1]).toEqual({ type: 'tokens', input: 105, output: 12 })
 })
 
-test('code cards get the open and closed tools and permissions', () => {
+test('agents get the open and closed tools and permissions', () => {
   const read = (request: AgentRequest) => {
     const list = antigravityProvider.getArguments(request, options.providers.antigravity)
     expect(list.filter((x) => x === '--settings')).toHaveLength(1)
@@ -39,12 +39,12 @@ test('code cards get the open and closed tools and permissions', () => {
   expect(code.allow).toEqual(expect.arrayContaining(['command(git diff)', 'command(git commit)', 'mcp(Unity/save)']))
   expect(code.deny).toEqual(expect.arrayContaining(['command(git -C)', 'command(rm)', 'command(git push)', 'mcp(Unity/play)']))
   expect(code.deny).not.toContain('command(git commit)')
-  expect(code.prompt).toMatch(/^Task\n\nRules[^]*You may commit[^]*Of the MCP server Unity, only these tools are open: save\.$/)
+  expect(code.prompt).toMatch(/^Task\n\nRules[^]*You may commit[^]*Of the MCP server Unity, only these tools are open: save\. [^]*request_permission/)
+  expect(code.allow).toContain('mcp(multiagenttool/request_permission)')
 
-  const general = read({ ...REQUEST, kind: 'general', servers: {}, closedTools: {} })
-  expect(general.prompt).toBe('Task')
-  expect(general.deny).toContain('command(*)')
-  expect(general.allow).not.toContain('command(git commit)')
+  const granted = read({ ...REQUEST, granted: [{ action: 'command', target: 'make all' }, { action: 'read', target: '/other' }] })
+  expect(granted.allow).toEqual(expect.arrayContaining(['command(make all)', 'read_file(/other)']))
+  expect(granted.prompt).toContain('The user also allowed you to run the command `make all`, to read /other.')
 })
 
 test('an agent that may change some files is kept away from the others', () => {
@@ -115,7 +115,14 @@ test('a sub-agent is shown with its role', () => {
 
 test('a missing permission without an answer is a failure', () => {
   const result = '{"event":"result","result":{"status":"SUCCESS","denied_actions":[{"action":"command"}]}}'
-  expect(parser.parse(result)).toMatchObject([{ type: 'failed', error: expect.stringContaining('command') }])
+  expect(parser.parse(result)).toEqual([{ type: 'failed', error: expect.stringContaining('command') }])
+
+  // The last command is the one that ended the run.
+  for (const command of ['ls', 'make all']) {
+    parser.parse(
+      `{"event":"step_update","step_update":{"step_index":6,"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"${command}"}}}}`)
+  }
+  expect(parser.parse(result)).toMatchObject([{ type: 'failed', missing: { action: 'command', target: 'make all' } }])
 
   parser.parse(
     '{"event":"step_update","step_update":{"step_index":9,"state":"DONE","step_type":"agent_response","text_delta":"Done"}}')
@@ -136,6 +143,47 @@ test('the quota is what is used of the limits for Gemini models', () => {
     ] } }
   })}`)).toEqual([{ name: 'seven_day', utilization: 0.25, resets: '2026-12-31T15:04:28Z' }, { name: 'five_hour', utilization: 0 }])
   expect(parse('{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h"}]}]}}}')).toEqual([])
+})
+
+test('a session with folders to read can not change them, and only asks git for the status', () => {
+  const list = antigravityProvider.getArguments({ ...REQUEST, servers: {}, readable: ['/notes', '/odd (1)'] }, options.providers.antigravity)
+  expect(list).not.toContain('/odd (1)')
+  const { allow, deny } = JSON.parse(list[list.indexOf('--settings') + 1]).permissions
+
+  expect(list).toEqual(expect.arrayContaining(['--sandbox', '--add-dir', '/notes']))
+  expect(list.filter((x) => x === '--settings')).toHaveLength(1)
+  expect(allow.filter((x: string) => x.startsWith('command('))).toEqual(['command(git -C /notes status)'])
+  expect(allow).toContain('read_file(/notes)')
+  expect(deny).toEqual(expect.arrayContaining(['write_file(/notes)', 'command(cat)', 'command(git -C /notes log)', 'command(git -C /notes push)']))
+})
+
+test('built-in Gemini models include Carbon, Neon and Helium', () => {
+  const gemini = options.list.filter((x) => x.provider === 'antigravity')
+  expect(gemini.map((x) => [x.id, x.name, x.model])).toEqual([
+    ['gemini-carbon', 'Gemini Carbon', 'gemini-4-carbon-high'],
+    ['gemini-neon', 'Gemini Neon', 'gemini-4-neon-high'],
+    ['gemini-helium', 'Gemini Helium', 'gemini-helium-medium']
+  ])
+  expect(gemini.map((x) => [x.id, x.defaultEffort, x.efforts])).toEqual([
+    ['gemini-carbon', 'high', ['low', 'medium', 'high']],
+    ['gemini-neon', 'high', ['low', 'medium', 'high', 'xhigh']],
+    ['gemini-helium', 'medium', ['low', 'medium', 'high', 'xhigh']]
+  ])
+  expect(options.list.every((x) => x.provider in options.providers && Boolean(x.description))).toBe(true)
+})
+
+test('effort selects the matching Antigravity model variant', () => {
+  const readModel = (model: string, effort?: AgentRequest['effort']) => {
+    const list = antigravityProvider.getArguments({ ...REQUEST, model, effort }, options.providers.antigravity)
+    return list[list.indexOf('--model') + 1]
+  }
+
+  expect(readModel('gemini-4-carbon-high')).toBe('gemini-4-carbon-high')
+  expect(readModel('gemini-4-carbon-high', 'high')).toBe('gemini-4-carbon-high')
+  expect(readModel('gemini-4-carbon-high', 'low')).toBe('gemini-4-carbon-low')
+  expect(readModel('gemini-4-neon-high', 'xhigh')).toBe('gemini-4-neon-xhigh')
+  expect(readModel('gemini-helium-medium', 'medium')).toBe('gemini-helium-medium')
+  expect(readModel('gemini-helium-medium', 'high')).toBe('gemini-helium-high')
 })
 
 test('an unsuccessful result is a failure', () => {

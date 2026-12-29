@@ -5,8 +5,8 @@ import { findTask, folderName, formatDetails, formatTime, getStatus } from './te
 
 interface CardProps {
   card: CardView
-  // Folder with the code of the list the card is in.
-  projectFolder: string | null
+  // Folder of the list the card is in.
+  listFolder: string | null
   currentStep: string
   orchestrations: Orchestration[]
   // Titles of the cards this one can wait for.
@@ -23,10 +23,11 @@ interface CardProps {
 }
 
 export function Card({
-  card, projectFolder, currentStep, orchestrations, cards, isSelected, isDragged, onDragStart, onDragEnd, onSelect,
+  card, listFolder, currentStep, orchestrations, cards, isSelected, isDragged, onDragStart, onDragEnd, onSelect,
   onDone, onArchive
 }: CardProps) {
   const { session } = card
+  const folder = card.folder ?? listFolder
   const status = getStatus(card, orchestrations)
   const isRunning = session?.state === 'running'
   const isDone = card.doneAt !== null
@@ -60,7 +61,7 @@ export function Card({
         )}
       </div>
       {card.archivedAt && <p className="muted">{`Arşivlendi: ${formatTime(card.archivedAt)}`}</p>}
-      {card.kind === 'code' && <p className="muted folder"><Folder size={14} />{folderName(card.folder ?? projectFolder)}</p>}
+      {folder && <p className="muted folder"><Folder size={14} />{folderName(folder)}</p>}
       {status && (
         <>
           {isRunning && currentStep && <p className="muted ellipsis">{currentStep}</p>}

@@ -1,7 +1,20 @@
 // Types used by both the main process and the user interface.
 
-export type CardKind = 'general' | 'code'
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type SessionState = 'running' | 'finished' | 'failed' | 'stopped'
+export const LIST_COLORS = ['blue', 'teal', 'green', 'amber', 'rose', 'purple'] as const
+export type ListColor = (typeof LIST_COLORS)[number]
+export const THEME_MODES = ['system', 'light', 'dark'] as const
+export type ThemeMode = (typeof THEME_MODES)[number]
+export const ACCENT_COLORS = ['indigo', 'blue', 'teal', 'green', 'amber', 'rose', 'purple'] as const
+export type AccentColor = (typeof ACCENT_COLORS)[number]
+
+export interface AppearanceSettings {
+  theme: ThemeMode
+  accent: AccentColor
+}
+
+export const DEFAULT_APPEARANCE: AppearanceSettings = { theme: 'system', accent: 'indigo' }
 // A connection step says that an MCP server can not be reached.
 export type StepKind = 'user' | 'text' | 'thinking' | 'tool' | 'agent' | 'connection'
 // A denied step was never carried out, because the agent has no permission for it.
@@ -10,8 +23,7 @@ export type StepState = 'running' | 'done' | 'failed' | 'denied'
 export interface CardInput {
   title: string
   description: string
-  kind: CardKind
-  // Project folder the agent works in. Only used for code cards. Null stands for the project of the list.
+  // Project folder the agent works in. Null stands for the folder of the list.
   folder: string | null
 }
 
@@ -19,7 +31,6 @@ export interface CardInput {
 export interface SessionInput {
   agentId: string
   prompt: string
-  kind: CardKind
   folder: string | null
 }
 
@@ -39,7 +50,18 @@ export interface Permissions {
   deleteFiles: boolean
   commit: boolean
   push: boolean
+  // Publishing sends content to claude.ai. Only Claude has a tool for it.
+  publishArtifacts: boolean
 }
+
+export type PermissionChoice = 'inherit' | 'open' | 'blocked'
+
+export interface ProjectPermissions {
+  commit: PermissionChoice
+  push: PermissionChoice
+}
+
+export type GitPermission = keyof ProjectPermissions
 
 export interface ServerSettings {
   name: string
@@ -58,7 +80,12 @@ export interface OrchestratorSettings {
 }
 
 export interface Settings {
+  appearance: AppearanceSettings
   permissions: Permissions
+  // Commit and push per list id.
+  projectPermissions: Record<number, ProjectPermissions>
+  // Chosen effort per agent id.
+  efforts: Record<string, Effort>
   orchestrator: OrchestratorSettings
   // Null when the file with the servers can not be read.
   servers: ServerSettings[] | null
@@ -72,15 +99,25 @@ export interface ConnectionProposal {
   affects: string[]
 }
 
-// Something an agent wants to have saved. That only happens when the user approves it.
+// One command, file or folder an agent needs that is not open to it.
+export interface PermissionRequest {
+  action: 'command' | 'read' | 'write'
+  // The whole command, or an absolute path.
+  target: string
+  // True when the tool of the agent also opens the command with anything written after it.
+  isPrefix?: boolean
+}
+
+// Something an agent wants to have saved or opened. That only happens when the user approves it.
 export interface Decision {
   id: number
-  // Name of the list, and so of the project, it is for.
+  // Name of the list, and so of the project, it is for. Empty for a request of a session without one.
   project: string
-  // The decision for the notes, or the reason for the connection.
+  // The decision for the notes, or the reason for the connection or the permission. Only the last can be empty.
   text: string
-  // Null when the decision is for the notes.
+  // Both are null when the decision is for the notes.
   connection: ConnectionProposal | null
+  permission: PermissionRequest | null
 }
 
 export interface CardView extends CardInput {
@@ -139,8 +176,18 @@ export interface QuotaWindow {
   name: string
   // Between 0 and 1.
   utilization: number
-  // When the window starts again, as the tool writes it.
+  // When the window starts again: an ISO time, or the words of a tool that only writes it for people.
   resets?: string
+  // When the utilization was read.
+  readAt?: string
+}
+
+export interface ProviderQuota {
+  // The name to show.
+  provider: string
+  windows: QuotaWindow[]
+  // The last read gave no answer, so the windows are older ones or missing.
+  isFailed: boolean
 }
 
 // A new task has no agent yet. A waiting one has, and starts by itself as soon as it can.
@@ -172,11 +219,17 @@ export interface ListContext {
   source: string | null
   // Folder with the code, when the notes name it.
   projectFolder: string | null
+  // Folder the notes name that can not be reached now, such as on a disk that is not connected.
+  missingFolder: string | null
+  // Where cards of the list without a folder of their own work: the code folder, else the folder of the notes. Null when
+  // each of them gets an empty folder.
+  folder: string | null
 }
 
 export interface BoardList {
   id: number
   name: string
+  color: ListColor | null
   context: ListContext
 }
 
@@ -185,9 +238,24 @@ export interface AgentInfo {
   name: string
   provider: string
   color: string
+  efforts?: Effort[]
+}
+
+// Unavailable when the app does not run as a packaged app.
+export type UpdatePhase = 'unavailable' | 'idle' | 'building' | 'installing' | 'restarting' | 'failed'
+export type UpdateFailure = 'build' | 'noApp' | 'busy' | 'install'
+
+export interface UpdateState {
+  phase: UpdatePhase
+  failure: UpdateFailure | null
+  // The end of what the build wrote.
+  output: string
+  // Folder the app is built from.
+  source: string
 }
 
 export interface BoardSnapshot {
+  update: UpdateState
   lists: BoardList[]
   agents: AgentInfo[]
   // Folders to choose from for code.
@@ -210,15 +278,17 @@ export type BoardEvent =
   | { type: 'settings'; settings: Partial<Settings> }
   // All orchestrators that have tasks.
   | { type: 'orchestrations'; orchestrations: Orchestration[] }
+  | { type: 'update'; update: UpdateState }
   | { type: 'session'; session: SessionView }
   | { type: 'step'; step: StepView }
-  // The provider is the name to show.
-  | { type: 'quota'; provider: string; windows: QuotaWindow[] }
+  | ({ type: 'quota' } & ProviderQuota)
 
 export type BoardErrorCode =
   | 'invalidCard'
   | 'folderNotFound'
   | 'invalidList'
+  | 'invalidFolderName'
+  | 'folderNotCreated'
   | 'unknownList'
   | 'listNotEmpty'
   | 'unknownAgent'
@@ -230,10 +300,16 @@ export type BoardErrorCode =
   | 'cardWithOrchestrator'
   | 'cardArchived'
   | 'noProjectFolder'
+  | 'projectFolderMissing'
   | 'tooManyRunning'
   | 'folderBusy'
   | 'noConversation'
   | 'commandNotFound'
+  | 'updateUnavailable'
+  | 'updateSourceMissing'
+  | 'updateFromBuild'
+  | 'updateWhileBusy'
+  | 'updating'
 
 // Errors lose their type on the way to the user interface, so results are sent as data.
 export type Result<T> = { ok: true; value: T } | { ok: false; code?: BoardErrorCode; message: string }
@@ -243,8 +319,10 @@ export interface BoardApi {
   platform: string
   load(): Promise<Result<BoardSnapshot>>
   getSessions(cardId: number): Promise<Result<SessionHistory[]>>
-  addList(name: string): Promise<Result<void>>
+  // With "createFolder", the list also gets a project folder with empty notes.
+  addList(name: string, createFolder: boolean): Promise<Result<void>>
   renameList(listId: number, name: string): Promise<Result<void>>
+  setListColor(listId: number, color: ListColor | null): Promise<Result<void>>
   moveList(listId: number, index: number): Promise<Result<void>>
   removeList(listId: number): Promise<Result<void>>
   create(listId: number, title: string): Promise<Result<void>>
@@ -265,12 +343,20 @@ export interface BoardApi {
   reply(cardId: number, text: string): Promise<Result<void>>
   stop(cardId: number): Promise<Result<void>>
   // Approving writes the decision to the notes of its project, or saves the connection. No agent starts.
+  // Only a permission is different: its session goes on once the user has answered all of its requests.
   decide(decisionId: number, isApproved: boolean): Promise<Result<void>>
   pickFolder(): Promise<Result<string | null>>
   // Running agents keep the permissions they were started with.
+  setAppearance(appearance: Partial<AppearanceSettings>): Promise<Result<void>>
   setPermission(name: keyof Permissions, isOpen: boolean): Promise<Result<void>>
+  setProjectPermission(listId: number, name: GitPermission, choice: PermissionChoice): Promise<Result<void>>
+  setEffort(agentId: string, effort: Effort): Promise<Result<void>>
   setTool(server: string, tool: string, isOpen: boolean): Promise<Result<void>>
   setOrchestrator(listId: number, agentId: string): Promise<Result<void>>
   setMaxAgents(count: number): Promise<Result<void>>
+  // Reads every quota that is not fresh, without running a model, and sends a quota event per provider.
+  refreshQuotas(): Promise<Result<void>>
+  // Builds the app from its source, installs it and starts it again. Progress comes as update events.
+  installUpdate(): Promise<Result<void>>
   onEvent(listener: (event: BoardEvent) => void): () => void
 }

@@ -1,10 +1,10 @@
-import { type DragEvent, useState } from 'react'
+import { type Dispatch, type DragEvent, type SetStateAction, useState } from 'react'
 import type { AgentInfo } from '../../shared/types'
 import { AddBox } from './AddBox'
 import type { BoardState } from './boardState'
 import { List } from './List'
 import { StartPanel } from './StartPanel'
-import { findTask } from './texts'
+import { describeMissingFolder, findTask } from './texts'
 import type { BoardActions } from './useBoard'
 
 export interface Dragged {
@@ -14,6 +14,9 @@ export interface Dragged {
 
 // Stands for the orchestrator of the project in the place of an agent.
 const ORCHESTRATOR = 'orchestrator'
+
+// A place to drop a card on. With a reason why not, it takes no card.
+type Target = AgentInfo & { unavailable?: string }
 
 // A card that was dropped on an agent, but is not sent yet.
 export interface PendingStart {
@@ -26,7 +29,7 @@ interface BoardPageProps {
   pending: PendingStart | null
   // What the user wrote for the agent, per card.
   notes: Record<number, string>
-  onPendingChange(pending: PendingStart | null): void
+  onPendingChange: Dispatch<SetStateAction<PendingStart | null>>
   onNoteChange(cardId: number, text: string): void
   actions: BoardActions
 }
@@ -44,13 +47,17 @@ export function BoardPage({ state, pending, notes, onPendingChange, onNoteChange
     return state.cards[cardId]?.session?.state !== 'running' && task !== 'new' && task !== 'waiting'
   }
 
-  // The orchestrator comes first. It needs a project with code.
-  function getTargets(cardId: number): AgentInfo[] {
+  // The orchestrator comes first. It needs a project folder.
+  function getTargets(cardId: number): Target[] {
     const list = state.lists.find((x) => x.id === state.cards[cardId]?.listId)
     const model = state.agents.find((x) => x.id === (list && state.settings?.orchestrator.agents[list.id]))
-    return list?.context.projectFolder && model
-      ? [{ id: ORCHESTRATOR, name: 'Orchestrator', provider: model.name, color: model.color }, ...state.agents]
-      : state.agents
+    const { folder, missingFolder } = list?.context ?? {}
+    if (!model || !folder) {
+      return state.agents
+    }
+
+    const unavailable = missingFolder ? describeMissingFolder(missingFolder) : undefined
+    return [{ id: ORCHESTRATOR, name: 'Orchestrator', provider: model.name, color: model.color, unavailable }, ...state.agents]
   }
 
   function onListDragOver(event: DragEvent) {
@@ -67,12 +74,16 @@ export function BoardPage({ state, pending, notes, onPendingChange, onNoteChange
     }
   }
 
-  // The panel stays open with its text when the start is refused.
-  async function send({ cardId, agentId }: PendingStart) {
+  // The panel closes at once, because the answer can take long: an orchestrator reads the quotas first. When the start is
+  // refused, it comes back with its text, unless another card is waiting to be sent by then.
+  async function send(start: PendingStart) {
+    const { cardId, agentId } = start
     const note = notes[cardId] ?? ''
+    onPendingChange(null)
     if (await (agentId === ORCHESTRATOR ? actions.orchestrate(cardId, note) : actions.start(cardId, agentId, note))) {
       onNoteChange(cardId, '')
-      onPendingChange(null)
+    } else {
+      onPendingChange((x) => x ?? start)
     }
   }
 
@@ -94,7 +105,13 @@ export function BoardPage({ state, pending, notes, onPendingChange, onNoteChange
           />
         ))}
         <div className="column">
-          <AddBox label="Liste ekle" placeholder="Proje adı" suggestions={unusedNames} onAdd={actions.addList} />
+          <AddBox
+            label="Liste ekle"
+            placeholder="Proje adı"
+            suggestions={unusedNames}
+            option="Proje klasörü de oluştur"
+            onAdd={actions.addList}
+          />
         </div>
       </main>
 
@@ -123,7 +140,7 @@ export function BoardPage({ state, pending, notes, onPendingChange, onNoteChange
           agent={pendingAgent}
           note={notes[pending.cardId] ?? ''}
           onNoteChange={(text) => onNoteChange(pending.cardId, text)}
-          onSend={() => send(pending)}
+          onSend={() => void send(pending)}
           onCancel={() => onPendingChange(null)}
         />
       )}
@@ -131,17 +148,21 @@ export function BoardPage({ state, pending, notes, onPendingChange, onNoteChange
   )
 }
 
-function AgentTarget({ agent, onDrop }: { agent: AgentInfo; onDrop(): void }) {
+function AgentTarget({ agent, onDrop }: { agent: Target; onDrop(): void }) {
   const [isDropTarget, setIsDropTarget] = useState(false)
 
+  // A card that is not accepted here can not be dropped.
   function accept(event: DragEvent) {
-    event.preventDefault()
-    setIsDropTarget(true)
+    if (!agent.unavailable) {
+      event.preventDefault()
+      setIsDropTarget(true)
+    }
   }
 
   return (
     <div
-      className={isDropTarget ? 'agentTarget dropTarget' : 'agentTarget'}
+      className={`agentTarget${isDropTarget ? ' dropTarget' : ''}${agent.unavailable ? ' unavailable' : ''}`}
+      aria-disabled={Boolean(agent.unavailable)}
       // Both events have to accept the card, or a drop right after entering is refused.
       onDragEnter={accept}
       onDragOver={accept}
@@ -153,7 +174,7 @@ function AgentTarget({ agent, onDrop }: { agent: AgentInfo; onDrop(): void }) {
     >
       <span className="dot" style={{ background: agent.color }} />
       <strong>{agent.name}</strong>
-      <span className="muted">{agent.provider}</span>
+      <span className="muted">{agent.unavailable ?? agent.provider}</span>
     </div>
   )
 }

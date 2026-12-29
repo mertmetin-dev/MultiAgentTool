@@ -47,7 +47,7 @@ export function AgentsPage({ active, state, actions }: AgentsPageProps) {
             </h3>
             <Card
               card={card}
-              projectFolder={state.lists.find((x) => x.id === getListId(card))?.context.projectFolder ?? null}
+              listFolder={state.lists.find((x) => x.id === getListId(card))?.context.folder ?? null}
               currentStep={state.currentSteps[card.id] ?? ''}
               orchestrations={state.orchestrations}
               cards={state.cards}

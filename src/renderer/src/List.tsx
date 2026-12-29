@@ -1,9 +1,10 @@
-import { Archive, ArrowLeft, BookOpen, Trash2 } from 'lucide-react'
+import { Archive, ArrowLeft, BookOpen, Palette, Trash2, X } from 'lucide-react'
 import { type DragEvent, useState } from 'react'
-import type { BoardList, CardView, Orchestration } from '../../shared/types'
+import { LIST_COLORS, type BoardList, type CardView, type ListColor, type Orchestration } from '../../shared/types'
 import { AddBox } from './AddBox'
 import type { Dragged } from './BoardPage'
 import { Card } from './Card'
+import { LIST_COLOR_LABELS, LIST_COLOR_TEXTS } from './texts'
 import type { BoardActions } from './useBoard'
 
 interface ListProps {
@@ -21,12 +22,13 @@ interface ListProps {
 export function List({ list, cards, currentSteps, orchestrations, allCards, selectedId, dragged, onDrag, actions }: ListProps) {
   const [isDropTarget, setIsDropTarget] = useState(false)
   const [isArchiveOpen, setIsArchiveOpen] = useState(false)
+  const [isColorPickerOpen, setIsColorPickerOpen] = useState(false)
   // The latest first.
   const archived = Object.values(allCards)
     .filter((x) => x.listId === list.id && x.archivedAt !== null)
     .sort((a, b) => b.archivedAt!.localeCompare(a.archivedAt!))
   const doneCount = cards.filter((x) => x.doneAt !== null).length
-  const { source, projectFolder } = list.context
+  const { source, folder } = list.context
   const isDragged = dragged?.type === 'list' && dragged.id === list.id
 
   function onDragOver(event: DragEvent) {
@@ -52,10 +54,21 @@ export function List({ list, cards, currentSteps, orchestrations, allCards, sele
     }
   }
 
+  function pickColor(color: ListColor | null) {
+    setIsColorPickerOpen(false)
+    if (color !== list.color) {
+      void actions.setListColor(list.id, color)
+    }
+  }
+
   return (
     // The column reaches down to the window edge, so a card can be dropped anywhere below the list as well.
     <div className="column" onDragEnter={onDragOver} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
-      <section className={`list${isDropTarget ? ' dropTarget' : ''}${isDragged ? ' dragged' : ''}`} aria-label={list.name}>
+      <section
+        className={`list${isDropTarget ? ' dropTarget' : ''}${isDragged ? ' dragged' : ''}`}
+        data-color={list.color ?? undefined}
+        aria-label={list.name}
+      >
         <div
           className="listHeader"
           draggable
@@ -63,6 +76,15 @@ export function List({ list, cards, currentSteps, orchestrations, allCards, sele
           onDragEnd={() => onDrag(null)}
         >
           <ListName name={list.name} onRename={(name) => actions.renameList(list.id, name)} />
+          <button
+            className={`plain round${isColorPickerOpen ? ' active' : ''}`}
+            onClick={() => setIsColorPickerOpen((x) => !x)}
+            aria-label={LIST_COLOR_TEXTS.button}
+            aria-expanded={isColorPickerOpen}
+            title={LIST_COLOR_TEXTS.button}
+          >
+            <Palette size={14} />
+          </button>
           {cards.length + archived.length > 0
             ? <span className="count">{isArchiveOpen ? `Arşiv · ${archived.length}` : cards.length}</span>
             : (
@@ -72,7 +94,37 @@ export function List({ list, cards, currentSteps, orchestrations, allCards, sele
             )}
         </div>
 
-        <p className="muted listContext" title={projectFolder ? `Kod klasörü: ${projectFolder}` : undefined}>
+        {isColorPickerOpen && (
+          <div
+            className="listColorPicker colorSwatches"
+            role="group"
+            aria-label={LIST_COLOR_TEXTS.button}
+            onKeyDown={(x) => x.key === 'Escape' && setIsColorPickerOpen(false)}
+          >
+            <button
+              className="colorSwatch none"
+              aria-pressed={list.color === null}
+              aria-label={LIST_COLOR_TEXTS.none}
+              title={LIST_COLOR_TEXTS.none}
+              onClick={() => pickColor(null)}
+            >
+              <X size={12} />
+            </button>
+            {LIST_COLORS.map((color) => (
+              <button
+                key={color}
+                className="colorSwatch"
+                data-swatch={color}
+                aria-pressed={list.color === color}
+                aria-label={LIST_COLOR_LABELS[color]}
+                title={LIST_COLOR_LABELS[color]}
+                onClick={() => pickColor(color)}
+              />
+            ))}
+          </div>
+        )}
+
+        <p className="muted listContext" title={folder ? `Çalışma klasörü: ${folder}` : undefined}>
           <BookOpen size={13} />
           {source ?? 'Bu adda bir proje klasörü yok'}
         </p>
@@ -83,7 +135,7 @@ export function List({ list, cards, currentSteps, orchestrations, allCards, sele
             <Card
               key={card.id}
               card={card}
-              projectFolder={projectFolder}
+              listFolder={folder}
               currentStep={currentSteps[card.id] ?? ''}
               orchestrations={orchestrations}
               cards={allCards}

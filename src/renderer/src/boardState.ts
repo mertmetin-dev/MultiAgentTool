@@ -1,12 +1,8 @@
 import type {
-  AgentInfo, BoardEvent, BoardList, BoardSnapshot, CardInput, CardView, Orchestration, SessionHistory, SessionView, Settings, StepView
+  AgentInfo, BoardEvent, BoardList, BoardSnapshot, CardInput, CardView, Orchestration, ProviderQuota, SessionHistory, SessionView,
+  Settings, StepView, UpdateState
 } from '../../shared/types'
-import { describeStep, quotaLabel } from './texts'
-
-export interface Quota {
-  label: string
-  percent: number
-}
+import { describeStep } from './texts'
 
 // The open card, with the changes that are not saved yet.
 export interface Selection {
@@ -28,10 +24,12 @@ export interface BoardState {
   // Card ids of every list, from top to bottom.
   order: Record<number, number[]>
   currentSteps: Record<number, string>
-  quotas: Quota[]
+  // By the name of the provider.
+  quotas: Record<string, ProviderQuota>
   orchestrations: Orchestration[]
   // Null until the board is loaded.
   settings: Settings | null
+  update: UpdateState
   selection: Selection | null
 }
 
@@ -44,7 +42,8 @@ export type BoardAction =
   | { type: 'projectAdded'; folder: string }
 
 export const emptyBoard: BoardState = {
-  isLoaded: false, lists: [], agents: [], projects: [], listNames: [], cards: {}, order: {}, currentSteps: {}, quotas: [], orchestrations: [], settings: null, selection: null
+  isLoaded: false, lists: [], agents: [], projects: [], listNames: [], cards: {}, order: {}, currentSteps: {}, quotas: {}, orchestrations: [], settings: null, selection: null,
+  update: { phase: 'unavailable', failure: null, output: '', source: '' }
 }
 
 export function boardReducer(state: BoardState, action: BoardAction): BoardState {
@@ -86,8 +85,8 @@ export function boardReducer(state: BoardState, action: BoardAction): BoardState
   }
 }
 
-export function toInput({ title, description, kind, folder }: CardView): CardInput {
-  return { title, description, kind, folder }
+export function toInput({ title, description, folder }: CardView): CardInput {
+  return { title, description, folder }
 }
 
 function applyEvent(state: BoardState, event: BoardEvent): BoardState {
@@ -103,6 +102,9 @@ function applyEvent(state: BoardState, event: BoardEvent): BoardState {
 
     case 'orchestrations':
       return { ...state, orchestrations: event.orchestrations }
+
+    case 'update':
+      return { ...state, update: event.update }
 
     case 'card': {
       const next = placeCard(state, event.card)
@@ -158,14 +160,8 @@ function applyEvent(state: BoardState, event: BoardEvent): BoardState {
     }
 
     case 'quota': {
-      const quotas = [...state.quotas]
-      for (const window of event.windows) {
-        const quota = { label: quotaLabel(event.provider, window.name), percent: window.utilization * 100 }
-        const index = quotas.findIndex((x) => x.label === quota.label)
-        quotas.splice(index < 0 ? quotas.length : index, 1, quota)
-      }
-
-      return { ...state, quotas }
+      const { type: _, ...quota } = event
+      return { ...state, quotas: { ...state.quotas, [quota.provider]: quota } }
     }
   }
 }

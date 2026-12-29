@@ -1,11 +1,14 @@
 import { useEffect, useReducer, useRef, useState } from 'react'
-import type { CardInput, Permissions, Result, SessionInput } from '../../shared/types'
+import type {
+  AppearanceSettings, CardInput, Effort, GitPermission, ListColor, PermissionChoice, Permissions, Result, SessionInput
+} from '../../shared/types'
 import { type BoardState, boardReducer, emptyBoard, toInput } from './boardState'
 import { describeError } from './texts'
 
 export interface BoardActions {
-  addList(name: string): Promise<boolean>
+  addList(name: string, createFolder: boolean): Promise<boolean>
   renameList(listId: number, name: string): Promise<boolean>
+  setListColor(listId: number, color: ListColor | null): Promise<boolean>
   moveList(listId: number, index: number): Promise<boolean>
   removeList(listId: number): Promise<boolean>
   addCard(listId: number, title: string): Promise<boolean>
@@ -27,10 +30,15 @@ export interface BoardActions {
   decide(decisionId: number, isApproved: boolean): Promise<boolean>
   // Returns null when the user picks nothing.
   pickFolder(): Promise<string | null>
+  setAppearance(appearance: Partial<AppearanceSettings>): Promise<boolean>
   setPermission(name: keyof Permissions, isOpen: boolean): Promise<boolean>
+  setProjectPermission(listId: number, name: GitPermission, choice: PermissionChoice): Promise<boolean>
+  setEffort(agentId: string, effort: Effort): Promise<boolean>
   setTool(server: string, tool: string, isOpen: boolean): Promise<boolean>
   setOrchestrator(listId: number, agentId: string): Promise<boolean>
   setMaxAgents(count: number): Promise<boolean>
+  refreshQuotas(): Promise<void>
+  installUpdate(): Promise<void>
   clearMessage(): void
 }
 
@@ -78,7 +86,7 @@ export function useBoard(): { state: BoardState; message: string; actions: Board
     const card = cards[cardId]
     const saved = toInput(card)
     const changed = edits.title !== saved.title || edits.description !== saved.description
-      || edits.kind !== saved.kind || (edits.kind === 'code' && edits.folder !== saved.folder)
+      || edits.folder !== saved.folder
     return !changed || card.session?.state === 'running' || (await request(window.board.update(cardId, edits))) !== null
   }
 
@@ -100,8 +108,9 @@ export function useBoard(): { state: BoardState; message: string; actions: Board
 
   const actions: BoardActions = {
     save,
-    addList: async (name) => (await request(window.board.addList(name))) !== null,
+    addList: async (name, createFolder) => (await request(window.board.addList(name, createFolder))) !== null,
     renameList: async (listId, name) => (await request(window.board.renameList(listId, name))) !== null,
+    setListColor: async (listId, color) => (await request(window.board.setListColor(listId, color))) !== null,
     moveList: async (listId, index) => (await request(window.board.moveList(listId, index))) !== null,
     removeList: async (listId) => (await request(window.board.removeList(listId))) !== null,
     addCard: async (listId, title) =>
@@ -158,10 +167,23 @@ export function useBoard(): { state: BoardState; message: string; actions: Board
 
       return folder ?? null
     },
+    setAppearance: async (appearance) => (await request(window.board.setAppearance(appearance))) !== null,
     setPermission: async (name, isOpen) => (await request(window.board.setPermission(name, isOpen))) !== null,
+    setProjectPermission: async (listId, name, choice) =>
+      (await request(window.board.setProjectPermission(listId, name, choice))) !== null,
+    setEffort: async (agentId, effort) => (await request(window.board.setEffort(agentId, effort))) !== null,
     setTool: async (server, tool, isOpen) => (await request(window.board.setTool(server, tool, isOpen))) !== null,
     setOrchestrator: async (listId, agentId) => (await request(window.board.setOrchestrator(listId, agentId))) !== null,
     setMaxAgents: async (count) => (await request(window.board.setMaxAgents(count))) !== null,
+    refreshQuotas: async () => {
+      await request(window.board.refreshQuotas())
+    },
+    // The update restarts the app, so the open card is saved first.
+    installUpdate: async () => {
+      if (await save()) {
+        await request(window.board.installUpdate())
+      }
+    },
     clearMessage: () => setMessage('')
   }
 

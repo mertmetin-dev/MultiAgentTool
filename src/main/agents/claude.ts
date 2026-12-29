@@ -5,34 +5,54 @@ import { type AgentProvider, type AgentRequest, type AgentStreamParser, type Age
 import { addRules, getPermissionRules } from './rules'
 
 const AGENT_TOOLS = ['Agent', 'Task']
+const GIT_READ_COMMANDS = ['status', 'log', 'show']
+// Only these exact forms, because "git diff" with paths can read files anywhere on the disk.
+const GIT_DIFF_COMMANDS = ['diff', 'diff --stat', 'diff --cached', 'diff --cached --stat', 'diff HEAD', 'diff HEAD --stat']
+// Also closes what the user's own settings may allow, because a session that only reads must not change anything.
+const READ_DENIED = [
+  'Bash(rm *)', 'Bash(rmdir *)',
+  ...['add', 'commit', 'push'].flatMap((x) => [`Bash(git ${x} *)`, `Bash(git * ${x})`, `Bash(git * ${x} *)`]),
+  // Git accepts shortened option names.
+  'Bash(git * --ou*)', 'Bash(git * --ext*)',
+  'Read(//**/.env)', 'Read(//**/.env.*)'
+]
+const UNSAFE_RULE_PATH = /[*?[\]{}()!,\\"$'`\p{Cc}]/u
 const TOKEN_VARIABLE = 'MULTIAGENTTOOL_TOKEN'
 const UNREACHABLE = ['failed', 'needs-auth']
 const QUOTA_LINE = /^Current (session|week \(all models\)): (\d+)% used(?:.*resets (.+))?$/gm
 
 // Runs the installed Claude Code command. The tool signs in on its own; this app never reads its login.
 export const claudeProvider: AgentProvider = {
-  getArguments: (request, options) => [
-    '-p', '--model', request.model, '--output-format', 'stream-json', '--verbose',
-    '--forward-subagent-text', '--strict-mcp-config',
-    // The token stays out of the arguments, because other programs can read those.
-    '--mcp-config', JSON.stringify({
-      mcpServers: {
-        ...Object.fromEntries(Object.entries(request.servers).map(([name, server]) => [name, toConfig(server)])),
-        [TOOL_SERVER]: { type: 'http', url: request.tools.url, headers: { Authorization: `Bearer \${${TOKEN_VARIABLE}}` } }
-      }
-    }),
-    ...(request.kind === 'code' ? options.codeArgs : options.generalArgs),
-    ...getPermissionRules(request, options).flatMap(({ allow, deny }) => [
-      ...(allow.length > 0 ? ['--allowedTools', allow.join(',')] : []),
-      ...(deny.length > 0 ? ['--disallowedTools', deny.join(',')] : [])
-    ]),
-    ...getServerPermissions(request.servers),
-    ...getLimits(request, options),
-    ...(request.externalId === null ? [] : ['--resume', request.externalId])
-  ],
-  getEnvironment: (request) => ({ [TOKEN_VARIABLE]: request.tools.token }),
+  getArguments: (request, options) => {
+    // Without arguments of their own, the folders would be open for changes as well.
+    const readable = options.readArgs ? (request.readable ?? []) : []
+    return [
+      '-p', '--model', request.model, ...(request.effort ? ['--effort', request.effort] : []), '--output-format', 'stream-json', '--verbose',
+      '--forward-subagent-text', '--strict-mcp-config',
+      // The token stays out of the arguments, because other programs can read those.
+      '--mcp-config', JSON.stringify({
+        mcpServers: {
+          ...Object.fromEntries(Object.entries(request.servers).map(([name, server]) => [name, toConfig(server)])),
+          [TOOL_SERVER]: { type: 'http', url: request.tools.url, headers: { Authorization: `Bearer \${${TOKEN_VARIABLE}}` } }
+        }
+      }),
+      ...readable.flatMap((x) => ['--add-dir', x]),
+      ...getToolArguments(request, readable.length > 0 ? options.readArgs! : options.codeArgs),
+      ...getReadPermissions(readable, options),
+      ...getPermissionRules(request, options).flatMap(({ allow, deny }) => [
+        ...(allow.length > 0 ? ['--allowedTools', allow.join(',')] : []),
+        ...(deny.length > 0 ? ['--disallowedTools', deny.join(',')] : [])
+      ]),
+      ...getServerPermissions(request),
+      ...getGranted(request),
+      ...getLimits(request, options),
+      ...(request.externalId === null ? [] : ['--resume', request.externalId])
+    ]
+  },
+  // Without the variable the tool is missing with "-p". It is not documented, so an update of Claude Code can change that.
+  getEnvironment: (request) => ({ [TOKEN_VARIABLE]: request.tools.token, ...(request.permissions.publishArtifacts && { CLAUDE_CODE_ARTIFACT: '1' }) }),
   getInput: addRules,
-  createParser: () => new ClaudeStreamParser(),
+  createParser: (_input, _output, closedTools) => new ClaudeStreamParser(closedTools),
   quota: { args: ['-p', '/usage', '--output-format', 'json', '--no-session-persistence'], parse: parseUsage }
 }
 
@@ -40,6 +60,8 @@ export class ClaudeStreamParser implements AgentStreamParser {
   // Sub-agents that keep running after their tool call has returned.
   private readonly backgroundAgents = new Set<string>()
   private readonly deniedCalls = new Set<string>()
+
+  constructor(private readonly closedTools: Record<string, string[]> = {}) {}
 
   parse(line: string): AgentUpdate[] {
     const root: unknown = JSON.parse(line)
@@ -65,7 +87,7 @@ export class ClaudeStreamParser implements AgentStreamParser {
 
     switch (getText(root, 'subtype')) {
       case 'init':
-        return sessionId === undefined ? [] : [{ type: 'conversation', externalId: sessionId }, ...parseServers(root), ...parseServerTools(root)]
+        return sessionId === undefined ? [] : [{ type: 'conversation', externalId: sessionId }, ...parseServers(root), ...parseServerTools(root, this.closedTools)]
 
       // Comes before the result of the call, which looks like any other error.
       case 'permission_denied':
@@ -114,16 +136,59 @@ function toConfig({ allowedTools: _, ...server }: McpServer): object {
   return { type: server.url ? 'http' : 'stdio', ...server }
 }
 
-// Adds to the tools allowed in agents.json. Every other tool of the servers is refused.
-function getServerPermissions(servers: Record<string, McpServer>): string[] {
-  const tools = Object.entries(servers).flatMap(([name, { allowedTools }]) => allowedTools.map((x) => `mcp__${name}__${x}`))
-  return tools.length === 0 ? [] : ['--allowedTools', tools.join(',')]
+// The list after "--tools" names every built-in tool a session gets.
+function getToolArguments({ permissions }: AgentRequest, args: string[]): string[] {
+  return permissions.publishArtifacts ? args.map((x, index) => (args[index - 1] === '--tools' ? `${x},Artifact` : x)) : args
+}
+
+// Opens read-only git inspection on the allowed folders without opening arbitrary shell commands or file output flags.
+function getReadPermissions(readable: string[], { limits }: ProviderOptions): string[] {
+  if (readable.length === 0) {
+    return []
+  }
+
+  const safe = readable.filter((x) => !UNSAFE_RULE_PATH.test(x))
+  const allow = safe
+    .flatMap((folder) => {
+      const variants = /\s/.test(folder) ? [`"${folder}"`, `'${folder}'`] : [folder, `"${folder}"`]
+      return variants.flatMap((target) => [
+        ...GIT_READ_COMMANDS.map((command) => `Bash(git -C ${target} ${command} *)`),
+        ...GIT_DIFF_COMMANDS.map((command) => `Bash(git -C ${target} ${command})`)
+      ])
+    })
+  return [
+    ...(allow.length > 0 ? ['--allowedTools', ...allow] : []),
+    // The second slash marks a path that starts at the root of the disk.
+    '--disallowedTools', ...READ_DENIED, ...limits.builds, ...safe.map((x) => `Edit(/${x}/**)`)
+  ]
+}
+
+// Adds to the tools allowed in agents.json. Every other tool of the servers is refused. Naming the closed ones also
+// keeps their descriptions, which can be longer than the task, out of the context.
+function getServerPermissions({ servers, closedTools }: AgentRequest): string[] {
+  const toNames = (name: string, tools: string[]) => tools.map((x) => `mcp__${name}__${x}`)
+  const open = Object.entries(servers).flatMap(([name, { allowedTools }]) => toNames(name, allowedTools))
+  const closed = Object.entries(closedTools).flatMap(([name, tools]) => toNames(name, tools))
+  return [
+    ...(open.length === 0 ? [] : ['--allowedTools', open.join(',')]),
+    ...(closed.length === 0 ? [] : ['--disallowedTools', closed.join(',')])
+  ]
+}
+
+// As settings, because a list in the arguments is split at commas. A rule without a wildcard opens exactly one command.
+function getGranted({ granted = [] }: AgentRequest): string[] {
+  const allow = granted.flatMap(({ action, target }) => {
+    const tool = action === 'read' ? 'Read' : 'Edit'
+    // The second slash marks a path that starts at the root of the disk.
+    return action === 'command' ? [`Bash(${target})`] : [`${tool}(/${target})`, `${tool}(/${target}/**)`]
+  })
+  return allow.length === 0 ? [] : ['--settings', JSON.stringify({ permissions: { allow } })]
 }
 
 // The mode in the arguments refuses every change that is not allowed here.
-function getLimits({ kind, writable, canBuild, orchestratorTools }: AgentRequest, { limits }: ProviderOptions): string[] {
+function getLimits({ writable, canBuild, orchestratorTools }: AgentRequest, { limits }: ProviderOptions): string[] {
   const tools = orchestratorTools.flatMap((x) => ['--allowedTools', `mcp__${TOOL_SERVER}__${x}`])
-  return kind !== 'code' || writable === null ? tools : [
+  return writable === null ? tools : [
     ...tools, ...limits.args,
     // The path can be a file or a folder. It starts at the folder of the agent.
     ...writable.flatMap((x) => ['--allowedTools', `Edit(/${x})`, `Edit(/${x}/**)`]),
@@ -141,14 +206,16 @@ function parseServers(root: unknown): AgentUpdate[] {
     }))
 }
 
-function parseServerTools(root: unknown): AgentUpdate[] {
+// Claude does not list the closed tools, so they are added. Otherwise they would be forgotten and loaded again next time.
+function parseServerTools(root: unknown, closedTools: Record<string, string[]>): AgentUpdate[] {
   const tools = getList(root, 'tools').map(String)
   return getList(root, 'mcp_servers')
     .filter((x) => getText(x, 'status') === 'connected' && getText(x, 'name') !== TOOL_SERVER)
     .map((x) => getText(x, 'name') ?? '')
     .map((server): AgentUpdate => {
       const prefix = `mcp__${server}__`
-      return { type: 'serverTools', server, tools: tools.filter((x) => x.startsWith(prefix)).map((x) => x.slice(prefix.length)) }
+      const listed = tools.filter((x) => x.startsWith(prefix)).map((x) => x.slice(prefix.length))
+      return { type: 'serverTools', server, tools: [...new Set([...listed, ...(closedTools[server] ?? [])])] }
     })
 }
 
@@ -196,7 +263,11 @@ function parseQuota(root: unknown): AgentUpdate[] {
         type: 'quota',
         windows: Object.entries(windows)
           .filter(([, window]) => typeof get(window, 'utilization') === 'number')
-          .map(([name, window]) => ({ name, utilization: getNumber(window, 'utilization') }))
+          .map(([name, window]) => ({
+            name, utilization: getNumber(window, 'utilization'),
+            // In seconds.
+            ...(getNumber(window, 'resetsAt') > 0 && { resets: new Date(getNumber(window, 'resetsAt') * 1000).toISOString() })
+          }))
       }]
     : []
 }

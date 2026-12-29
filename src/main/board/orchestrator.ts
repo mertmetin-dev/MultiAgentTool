@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs'
 import { dirname, join, normalize } from 'node:path'
-import type { BoardEvent, CardView, Orchestration, OrchestratorSettings, SessionView, StepView, TaskState } from '../../shared/types'
+import type { BoardEvent, CardView, Effort, Orchestration, OrchestratorSettings, SessionView, StepView, TaskState } from '../../shared/types'
 import { get, getList, getText } from '../agents/json'
 import type { AgentDefinition, AgentOptions } from '../agents/options'
 import { type AgentRunner, overlaps } from './agentRunner'
@@ -16,6 +16,9 @@ const TOOLS = ['get_tasks', 'read_task', 'assign_task', 'continue_task', 'stop_t
 const MAX_STARTS = 2
 const MAX_ANSWER_LENGTH = 4000
 const MAX_STEPS = 30
+// Used when agents.json of the data folder names none.
+const MIN_QUOTA = 0.1
+const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
 const ACTIVE: TaskState[] = ['new', 'waiting', 'running']
 
 // These have a meaning in the permissions of the command-line tools.
@@ -25,11 +28,17 @@ const INSTRUCTIONS = `You are the orchestrator of this project. The user gives y
 
 When there is a new task:
 1. Look at what the running agents do (get_tasks, read_task), and look into the project just enough to know which files the task needs.
-2. Choose the agent. All of them are open to you, from every provider, not only your own. Take the lightest one that does the task well, and mind how much quota its provider has left: prefer the provider with more left, and give no large task to one that is nearly used up.
+2. Choose the agent and its effort. All agents are open to you, from every provider, not only your own. Start light and go up only when needed, because the quota is limited:
+   - Small and clear work: a fast and light agent, with a low effort.
+   - Everyday programming: an agent for everyday programming.
+   - An agent marked "needs a reason": only when the task is really hard, or a lighter agent has failed it. Say why in "reason". A task that is only important or long is not hard.
+   When a light agent fails a task because it was too much for it, give it to a stronger one. A task can only be started twice.
+   Take the lowest effort that does the task well. get_tasks shows which ones are open, the highest is set by the user. Without "effort" the highest is used.
+   Mind how much quota each provider has left: prefer the provider with more left. No agent is started when its provider is nearly used up.
 3. Choose what the agent may change. Tasks whose files do not overlap run at the same time, the others wait for each other by themselves.
    - "read": nothing. For research, reviews and plans.
    - "files": only the files and folders you name. For work that is clearly limited to them. Leave out files another agent changes.
-   - "project": everything, as the only agent that writes. The only choice with MCP servers (such as an open editor), builds, tests, deleting files or a commit. Take it also when you are not sure.
+   - "project": everything, as the only agent that writes. The only choice with MCP servers (such as an open editor), builds, tests, deleting files, commit or push. Take it also when you are not sure.
 4. Call assign_task. In the instructions, give the agent what it can not know: which files matter, what others are working on, what to leave alone. It gets the text of the card anyway.
 Assign every new task before you end your turn. Then end it. You are called again when an agent has ended or the user adds something, so never wait or check again in a loop.
 
@@ -46,6 +55,8 @@ interface Task {
   state: TaskState
   waitsFor: Set<number>
   agent: AgentDefinition | null
+  // Null stands for the one of the settings.
+  effort: Effort | null
   // Relative to the folder of the card. Null stands for all of it.
   writable: string[] | null
   // What the agent gets on its next start.
@@ -71,6 +82,8 @@ interface Project {
 export interface LaunchOptions {
   writable: string[] | null
   canBuild?: boolean
+  // Applied only when the settings and the model allow it.
+  effort?: Effort | null
   orchestratorTools?: string[]
   // Goes before the prompt, but is not shown in the session.
   context?: string
@@ -81,9 +94,11 @@ export interface OrchestratorBoard {
   launch(card: CardView, agent: AgentDefinition, prompt: string, previous: SessionRow | null, options: LaunchOptions): Promise<void>
   // Text the agent gets for a card.
   describeTask(card: CardView, note: string): string
-  // Folder a card is worked on in. Null when it has none, as every general card.
+  // Folder of the project a card is worked on in. Null when it has none or it can not be reached.
   getFolder(card: CardView): string | null
   getSettings(): OrchestratorSettings
+  // Efforts an agent may get, from low to high. Empty when its model has none.
+  getEfforts(agentId: string): Effort[]
 }
 
 // Gives the cards the user hands over to agents, one orchestrator per project. An orchestrator is an agent itself. It only
@@ -126,7 +141,8 @@ export class Orchestrator implements OrchestratorTools {
     const news = describeNew(cardId)
     project.news.push(news)
     project.tasks.set(cardId, {
-      cardId, note, state: 'new', waitsFor: new Set(), agent: null, writable: null, prompt: '', isContinuing: false, starts: 0, isContinued: false
+      cardId, note, state: 'new', waitsFor: new Set(), agent: null, effort: null, writable: null, prompt: '', isContinuing: false, starts: 0,
+      isContinued: false
     })
     this.publishAll()
 
@@ -224,6 +240,15 @@ export class Orchestrator implements OrchestratorTools {
     }
   }
 
+  // The user refused what the agent of a task asked for, so somebody has to decide how the task goes on.
+  tellRejected(cardId: number): void {
+    const found = this.findTask(cardId)
+    if (found?.task.state === 'failed') {
+      found.project.news.push(`The user did not allow what the agent of task #${cardId} asked for.`)
+      this.wakeLater(found.project)
+    }
+  }
+
   describeTools(): object[] {
     const task = { type: 'integer', description: 'Number of the task' }
     const text = (description: string) => ({ type: 'string', description })
@@ -238,6 +263,8 @@ export class Orchestrator implements OrchestratorTools {
         'and a place is free. Calling it again for a waiting task replaces the plan.', {
           task,
           agent: { type: 'string', enum: this.options.list.map((x) => x.id) },
+          effort: { type: 'string', enum: EFFORTS, description: 'How much the agent may think. Only the levels get_tasks shows for it.' },
+          reason: text('Why no lighter agent will do. Required for an agent that needs a reason.'),
           access: { type: 'string', enum: ['read', 'files', 'project'], description: 'What the agent may change' },
           files: {
             type: 'array', items: { type: 'string' },
@@ -313,6 +340,12 @@ export class Orchestrator implements OrchestratorTools {
       throw new Refusal(`Name one of these agents: ${this.options.list.map((x) => x.id).join(', ')}. The access is "read", "files" or "project".`)
     }
 
+    if (agent.needsReason && !getText(input, 'reason')?.trim()) {
+      throw new Refusal(`${agent.name} needs a reason. Say in "reason" why no lighter agent will do, or take a lighter one.`)
+    }
+
+    this.ensureQuota(agent)
+    const effort = (getText(input, 'effort') as Effort | undefined) ?? null
     const folder = this.board.getFolder(this.db.findCard(task.cardId)!)
     const writable = folder === null || access === 'read' ? [] : access === 'project' ? null : readPaths(folder, getList(input, 'files'))
     const after = getList(input, 'after').map(Number)
@@ -322,13 +355,17 @@ export class Orchestrator implements OrchestratorTools {
     }
 
     Object.assign(task, {
-      agent, writable, prompt: getText(input, 'instructions')?.trim() ?? '', isContinuing: false, state: 'waiting',
+      agent, effort, writable, prompt: getText(input, 'instructions')?.trim() ?? '', isContinuing: false, state: 'waiting',
       waitsFor: new Set([...after, ...this.findOverlaps(project, task, writable)])
     } satisfies Partial<Task>)
     // It came during this turn and is planned already, so it needs no turn of its own.
     project.news = project.news.filter((x) => x !== describeNew(task.cardId))
     this.advance()
-    return this.describeStart(project, task)
+    const open = this.board.getEfforts(agent.id)
+    const ignored = effort && !open.includes(effort)
+      ? ` The effort "${effort}" is not open for it, so ${open.length > 0 ? `"${open.at(-1)}" is used` : 'it runs without one'}.`
+      : ''
+    return this.describeStart(project, task) + ignored
   }
 
   private continue(project: Project, task: Task, message: string): string {
@@ -344,6 +381,7 @@ export class Orchestrator implements OrchestratorTools {
       throw new Refusal(message ? 'The task was continued once already. Tell the user what is wrong and end your turn.' : 'The message is empty.')
     }
 
+    this.ensureQuota(task.agent!)
     Object.assign(task, {
       prompt: message, isContinuing: true, isContinued: true, state: 'waiting',
       waitsFor: new Set(this.findOverlaps(project, task, task.writable))
@@ -388,12 +426,49 @@ export class Orchestrator implements OrchestratorTools {
         const folder = this.board.getFolder(this.db.findCard(task.cardId)!)
         if (task.state === 'waiting' && running < maxAgents && getBlockers(project.tasks, task).length === 0
           && (folder === null || this.runner.isFree(folder, task.writable))) {
-          void this.startTask(project, task)
+          // Only waits when the quota has to be read, so that otherwise the agent takes its place at once.
+          const quotaRead = this.runner.refreshQuota(task.agent!.provider)
+          const shortage = quotaRead ? null : this.findShortage(task.agent!)
+          if (quotaRead) {
+            void quotaRead.then(() => this.advance())
+          } else if (shortage) {
+            this.holdBack(project, task, shortage)
+          } else {
+            void this.startTask(project, task)
+          }
         }
       }
     }
 
     this.publishAll()
+  }
+
+  // The task counts as failed until the orchestrator plans it again. It can not choose the same provider while the
+  // quota stays that low, so this does not go round in circles.
+  private holdBack(project: Project, task: Task, shortage: string): void {
+    task.state = 'failed'
+    // The message never reached the agent.
+    task.isContinued &&= !task.isContinuing
+    project.news.push(`Task #${task.cardId} was not started: ${shortage} Give it to an agent of another provider, or tell the user.`)
+    this.wakeLater(project)
+  }
+
+  // Null when there is enough left, or nobody knows how much.
+  private findShortage({ provider }: AgentDefinition): string | null {
+    const window = this.runner.getFullestWindow(provider)
+    const left = window && Math.round(100 - window.utilization * 100)
+    const minimum = Math.round((this.options.orchestrator.minQuota ?? MIN_QUOTA) * 100)
+    return window && left! < minimum
+      ? `${this.options.providers[provider].name} has only ${left}% of its ${window.name} quota left, less than ${minimum}%` +
+        `${window.resets ? ` (starts again: ${window.resets})` : ''}.`
+      : null
+  }
+
+  private ensureQuota(agent: AgentDefinition): void {
+    const shortage = this.findShortage(agent)
+    if (shortage) {
+      throw new Refusal(`${shortage} Choose an agent of another provider, or tell the user and end your turn.`)
+    }
   }
 
   private async startTask(project: Project, task: Task): Promise<void> {
@@ -406,7 +481,7 @@ export class Orchestrator implements OrchestratorTools {
     try {
       await this.board.launch(
         card, task.agent!, previous ? task.prompt : [this.board.describeTask(card, task.note), instructions].filter(Boolean).join('\n\n'),
-        previous, { writable: task.writable })
+        previous, { writable: task.writable, effort: task.effort })
     } catch (error) {
       console.error(`Starting card ${task.cardId} failed`, error)
       task.state = 'failed'
@@ -439,8 +514,10 @@ export class Orchestrator implements OrchestratorTools {
     } else if (found) {
       const { project, task } = found
       const isStoppedByOrchestrator = task.state === 'failed'
-      task.state = isStoppedByOrchestrator || session.state === 'failed' ? 'failed' : session.state === 'finished' ? 'done' : 'stopped'
-      project.news.push(this.describeEnd(task, session, isStoppedByOrchestrator))
+      // Not done yet, so the tasks behind it have to wait until the user answers.
+      const isAsking = session.state === 'finished' && this.db.findCard(task.cardId)!.decisions.some((x) => x.permission)
+      task.state = isStoppedByOrchestrator || isAsking || session.state === 'failed' ? 'failed' : session.state === 'finished' ? 'done' : 'stopped'
+      project.news.push(this.describeEnd(task, session, isStoppedByOrchestrator, isAsking))
       this.wakeLater(project)
     }
 
@@ -451,8 +528,9 @@ export class Orchestrator implements OrchestratorTools {
     }
   }
 
-  private describeEnd({ cardId }: Task, { state, error }: SessionView, isStoppedByOrchestrator: boolean): string {
-    const reason = isStoppedByOrchestrator ? 'stopped by you' : state === 'stopped' ? 'stopped by the user, leave it' : state === 'failed' ? `failed: ${error}` : 'done'
+  private describeEnd({ cardId }: Task, { state, error }: SessionView, isStoppedByOrchestrator: boolean, isAsking: boolean): string {
+    const reason = isStoppedByOrchestrator ? 'stopped by you'
+      : isAsking ? 'waits for a permission from the user. Leave it: when the user allows it, the agent goes on by itself' : state === 'stopped' ? 'stopped by the user, leave it' : state === 'failed' ? `failed: ${error}` : 'done'
     return `Task #${cardId} has ended (${reason}). ${this.describeAnswer(cardId)}`
   }
 
@@ -509,7 +587,14 @@ export class Orchestrator implements OrchestratorTools {
   }
 
   private describeState({ tasks }: Project, quotas?: Awaited<ReturnType<AgentRunner['readQuotas']>>): string {
-    const agents = this.options.list.map((x) => `- ${x.id}: ${x.name} (${this.options.providers[x.provider].name}). ${x.description ?? ''}`)
+    const agents = this.options.list.map((x) => {
+      const efforts = this.board.getEfforts(x.id)
+      return [
+        `- ${x.id}: ${x.name} (${this.options.providers[x.provider].name}). ${x.description ?? ''}`,
+        ...(efforts.length > 0 ? [`Effort: ${efforts.join(', ')}.`] : []),
+        ...(x.needsReason ? ['Needs a reason.'] : [])
+      ].join(' ')
+    })
     const limits = Object.entries(quotas ?? {}).map(([name, windows]) =>
       `- ${name}: ${windows.map((x) => `${x.name} ${Math.round(100 - x.utilization * 100)}% left${x.resets ? ` (starts again: ${x.resets})` : ''}`).join(', ') || 'unknown'}`)
     return [
@@ -522,8 +607,7 @@ export class Orchestrator implements OrchestratorTools {
   private describeTask(tasks: Map<number, Task>, task: Task): string {
     const card = this.db.findCard(task.cardId)!
     if (task.state === 'new') {
-      const kind = card.kind === 'code' ? 'new' : 'new, only searches the web and needs no files'
-      return `- #${card.id} (${kind}):\n<task>\n${this.board.describeTask(card, task.note)}\n</task>`
+      return `- #${card.id} (new):\n<task>\n${this.board.describeTask(card, task.note)}\n</task>`
     }
 
     const files = task.writable === null ? 'the whole project' : task.writable.join(', ') || 'nothing'
@@ -548,7 +632,7 @@ export class Orchestrator implements OrchestratorTools {
   private open(listId: number, isFresh: boolean): Project {
     const list = this.db.getLists().find((x) => x.id === listId)!
     const found = this.db.findOrchestrator(listId)
-    const cardId = found ?? this.db.addCard(null, { title: `Orchestrator · ${list.name}`, description: '', kind: 'code', folder: null }, listId)
+    const cardId = found ?? this.db.addCard(null, { title: `Orchestrator · ${list.name}`, description: '', folder: null }, listId)
     if (found === undefined) {
       this.publish({ type: 'card', card: this.db.findCard(cardId)! })
     }

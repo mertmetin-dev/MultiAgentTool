@@ -1,10 +1,13 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
-import type { CardInput, CardView, ConnectionProposal, Decision, SessionHistory, SessionState, SessionView, StepView } from '../../shared/types'
+import type {
+  CardInput, CardView, ConnectionProposal, Decision, Effort, ListColor, PermissionRequest, SessionHistory, SessionState, SessionView, StepView
+} from '../../shared/types'
 
-const SCHEMA_VERSION = 8
+const SCHEMA_VERSION = 11
 
-const CARD_FIELDS = 'id, title, description, kind, folder, listId, position, orchestrates, doneAt, archivedAt'
+const CARD_FIELDS = 'id, title, description, folder, listId, position, orchestrates, doneAt, archivedAt'
 
+// Nothing reads "kind" any more. It stays, so the table does not have to be copied.
 const CARD_COLUMNS = `(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
@@ -41,6 +44,15 @@ const UPGRADE_FROM_7 = `
   ALTER TABLE cards ADD COLUMN doneAt TEXT;
   ALTER TABLE cards ADD COLUMN archivedAt TEXT;
 `
+
+// The effort an orchestrator chose for the session. Null when the one of the settings counts.
+const UPGRADE_FROM_8 = 'ALTER TABLE sessions ADD COLUMN effort TEXT;'
+
+// What the agent wants to have opened, as JSON. Null for every other decision.
+const UPGRADE_FROM_9 = 'ALTER TABLE decisions ADD COLUMN permission TEXT;'
+
+// Optional color name for a list. Null stands for the default look.
+const UPGRADE_FROM_10 = 'ALTER TABLE lists ADD COLUMN color TEXT;'
 
 const SCHEMA = `
   CREATE TABLE lists (
@@ -86,6 +98,9 @@ const SCHEMA = `
   ${UPGRADE_FROM_5}
   ${UPGRADE_FROM_6}
   ${UPGRADE_FROM_7}
+  ${UPGRADE_FROM_8}
+  ${UPGRADE_FROM_9}
+  ${UPGRADE_FROM_10}
 `
 
 // Version 1 required a list for every card. SQLite can only change that by copying the table.
@@ -110,11 +125,15 @@ const UPGRADE_FROM_3 = `
 `
 
 // The step at index 0 upgrades version 1, and so on.
-const UPGRADES = [UPGRADE_FROM_1, UPGRADE_FROM_2, UPGRADE_FROM_3, DECISIONS, UPGRADE_FROM_5, UPGRADE_FROM_6, UPGRADE_FROM_7]
+const UPGRADES = [
+  UPGRADE_FROM_1, UPGRADE_FROM_2, UPGRADE_FROM_3, DECISIONS, UPGRADE_FROM_5, UPGRADE_FROM_6, UPGRADE_FROM_7, UPGRADE_FROM_8, UPGRADE_FROM_9,
+  UPGRADE_FROM_10
+]
 
 export interface SessionRow extends Omit<SessionView, 'canContinue'> {
   externalId: string | null
   folder: string | null
+  effort: Effort | null
 }
 
 type CardRow = Omit<CardView, 'session' | 'decisions'>
@@ -124,12 +143,13 @@ export interface DecisionRow extends Decision {
   state: 'waiting' | 'approved' | 'rejected'
 }
 
-// The connection is still text.
-type Stored<T extends Decision> = Omit<T, 'connection'> & { connection: string | null }
+// The connection and the permission are still text.
+type Stored<T extends Decision> = Omit<T, 'connection' | 'permission'> & { connection: string | null; permission: string | null }
 
 export interface ListRow {
   id: number
   name: string
+  color: ListColor | null
 }
 
 export class Database {
@@ -166,15 +186,19 @@ export class Database {
   }
 
   getLists(): ListRow[] {
-    return this.all<ListRow>('SELECT id, name FROM lists ORDER BY position')
+    return this.all<ListRow>('SELECT id, name, color FROM lists ORDER BY position')
   }
 
-  addList(name: string): void {
-    this.run('INSERT INTO lists (name, position) VALUES (?, (SELECT coalesce(max(position), -1) + 1 FROM lists))', name)
+  addList(name: string): number {
+    return this.run('INSERT INTO lists (name, position) VALUES (?, (SELECT coalesce(max(position), -1) + 1 FROM lists))', name)
   }
 
   renameList(id: number, name: string): void {
     this.run('UPDATE lists SET name = ? WHERE id = ?', name, id)
+  }
+
+  setListColor(id: number, color: ListColor | null): void {
+    this.run('UPDATE lists SET color = ? WHERE id = ?', color, id)
   }
 
   removeList(id: number): void {
@@ -207,8 +231,8 @@ export class Database {
   addCard(listId: number | null, input: CardInput, orchestrates: number | null = null): number {
     return this.run(
       `INSERT INTO cards (title, description, kind, folder, listId, orchestrates, position, createdAt)
-       VALUES (?, ?, ?, ?, ?, ?, (SELECT coalesce(max(position), -1) + 1 FROM cards WHERE listId = ? AND archivedAt IS NULL), ?)`,
-      input.title, input.description, input.kind, input.folder, listId, orchestrates, listId, now()
+       VALUES (?, ?, 'code', ?, ?, ?, (SELECT coalesce(max(position), -1) + 1 FROM cards WHERE listId = ? AND archivedAt IS NULL), ?)`,
+      input.title, input.description, input.folder, listId, orchestrates, listId, now()
     )
   }
 
@@ -217,8 +241,7 @@ export class Database {
   }
 
   updateCard(id: number, input: CardInput): void {
-    this.run('UPDATE cards SET title = ?, description = ?, kind = ?, folder = ? WHERE id = ?',
-      input.title, input.description, input.kind, input.folder, id)
+    this.run('UPDATE cards SET title = ?, description = ?, folder = ? WHERE id = ?', input.title, input.description, input.folder, id)
   }
 
   removeCard(id: number): void {
@@ -272,7 +295,7 @@ export class Database {
   addSession(cardId: number, agentId: string, agentName: string, folder: string): SessionRow {
     const session: Omit<SessionRow, 'id'> = {
       cardId, agentId, agentName, externalId: null, folder, state: 'running', error: null,
-      startedAt: now(), endedAt: null, inputTokens: 0, outputTokens: 0
+      startedAt: now(), endedAt: null, inputTokens: 0, outputTokens: 0, effort: null
     }
     const id = this.run(
       'INSERT INTO sessions (cardId, agentId, agentName, folder, state, startedAt) VALUES (?, ?, ?, ?, ?, ?)',
@@ -287,6 +310,10 @@ export class Database {
       session.externalId, session.state, session.error, session.endedAt, session.inputTokens, session.outputTokens, session.id)
   }
 
+  setSessionEffort(id: number, effort: Effort): void {
+    this.run('UPDATE sessions SET effort = ? WHERE id = ?', effort, id)
+  }
+
   saveStep(step: StepView): void {
     this.run(
       `INSERT INTO steps (sessionId, key, parentKey, kind, state, title, body, output, createdAt)
@@ -296,15 +323,31 @@ export class Database {
       step.sessionId, step.key, step.parentKey, step.kind, step.state, step.title, step.body, step.output, now())
   }
 
-  addDecision(sessionId: number, project: string, text: string, connection: ConnectionProposal | null): void {
+  addDecision(
+    sessionId: number, project: string, text: string, connection: ConnectionProposal | null, permission: PermissionRequest | null = null
+  ): void {
     const state: DecisionRow['state'] = 'waiting'
-    this.run('INSERT INTO decisions (sessionId, project, text, connection, state, createdAt) VALUES (?, ?, ?, ?, ?, ?)',
-      sessionId, project, text, connection && JSON.stringify(connection), state, now())
+    this.run('INSERT INTO decisions (sessionId, project, text, connection, permission, state, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      sessionId, project, text, connection && JSON.stringify(connection), permission && JSON.stringify(permission), state, now())
+  }
+
+  // Everything the agent of the session asked to have opened, in any state.
+  getRequests(sessionId: number): (DecisionRow & { permission: PermissionRequest })[] {
+    return this.getDecisions(
+      `SELECT id, sessionId, project, text, connection, permission, state FROM decisions
+       WHERE sessionId = ? AND permission IS NOT NULL ORDER BY id`, sessionId)
+  }
+
+  // Nobody waits for the requests of earlier sessions of the card any more.
+  closeOldRequests(cardId: number, sessionId: number): void {
+    this.run(
+      `UPDATE decisions SET state = 'rejected' WHERE state = 'waiting' AND permission IS NOT NULL AND sessionId <> ?
+       AND sessionId IN (SELECT id FROM sessions WHERE cardId = ?)`, sessionId, cardId)
   }
 
   findDecision(id: number): (DecisionRow & { cardId: number; agentName: string }) | undefined {
     return this.getDecisions<DecisionRow & { cardId: number; agentName: string }>(
-      `SELECT decisions.id, sessionId, project, text, connection, decisions.state, cardId, agentName
+      `SELECT decisions.id, sessionId, project, text, connection, permission, decisions.state, cardId, agentName
        FROM decisions JOIN sessions ON sessions.id = sessionId WHERE decisions.id = ?`, id)[0]
   }
 
@@ -314,14 +357,14 @@ export class Database {
 
   getWaitingDecisions(cardId: number): Decision[] {
     return this.getDecisions<Decision>(
-      `SELECT decisions.id, project, text, connection FROM decisions JOIN sessions ON sessions.id = sessionId
+      `SELECT decisions.id, project, text, connection, permission FROM decisions JOIN sessions ON sessions.id = sessionId
        WHERE cardId = ? AND decisions.state = 'waiting' ORDER BY decisions.id`, cardId)
   }
 
   // Answers of the user that the agent of the session does not know yet.
   getUnreportedDecisions(sessionId: number): DecisionRow[] {
     return this.getDecisions<DecisionRow>(
-      `SELECT id, sessionId, project, text, connection, state FROM decisions
+      `SELECT id, sessionId, project, text, connection, permission, state FROM decisions
        WHERE sessionId = ? AND state <> 'waiting' AND isReported = 0 ORDER BY id`, sessionId)
   }
 
@@ -342,7 +385,9 @@ export class Database {
   }
 
   private getDecisions<T extends Decision>(sql: string, id: number): T[] {
-    return this.all<Stored<T>>(sql, id).map((x) => ({ ...x, connection: x.connection && JSON.parse(x.connection) }) as T)
+    return this.all<Stored<T>>(sql, id).map((x) => ({
+      ...x, connection: x.connection && JSON.parse(x.connection), permission: x.permission && JSON.parse(x.permission)
+    }) as T)
   }
 
   private all<T>(sql: string, ...values: SQLInputValue[]): T[] {
@@ -354,7 +399,7 @@ export class Database {
   }
 }
 
-export function toSessionView({ externalId, folder: _, ...session }: SessionRow): SessionView {
+export function toSessionView({ externalId, folder: _, effort: __, ...session }: SessionRow): SessionView {
   return { ...session, canContinue: externalId !== null }
 }
 

@@ -14,20 +14,30 @@ const REACHED_SERVERS = join(homedir(), '.gemini', 'antigravity-cli', 'mcp')
 
 // The quota shared by the Gemini models, with the names Claude uses for the same windows.
 const QUOTA_WINDOWS: Record<string, string | undefined> = { 'gemini-5h': 'five_hour', 'gemini-weekly': 'seven_day' }
+const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/
+// Rules match the start of a command only, so anything may follow. With "--output" these could write any file.
+const GIT_CLOSED_COMMANDS = ['diff', 'log', 'show', 'add', 'commit', 'push']
+const UNSAFE_RULE_PATH = /[*?[\]{}()!,\\"$'`\p{Cc}]/u
 
 // Runs the installed Antigravity CLI. The tool signs in on its own; this app never reads its login.
 export const antigravityProvider: AgentProvider = {
-  getArguments: (request, options) => [
-    '-p', addRules(request, options),
-    '--model', request.model, '--output-format', 'stream-json', '--disable-slash-commands',
-    // Without a shared server, ending the process also ends the agent.
-    '--no-server',
-    // Tool servers can only be given in a file. A folder of its own keeps that file out of the user's project.
-    '--add-dir', request.setupFolder,
-    ...(request.kind === 'code' ? options.codeArgs : options.generalArgs),
-    ...(request.kind === 'code' && options.codeRules ? ['--settings', getSettings(request, options)] : []),
-    ...(request.externalId === null ? [] : ['--conversation', request.externalId])
-  ],
+  getArguments: (request, options) => {
+    // A folder that can not be named in a rule could not be protected from changes, so it is left out.
+    const readable = options.readRules ? (request.readable ?? []).filter((x) => !/[()\p{Cc}]/u.test(x)) : []
+    return [
+      '-p', addRules(request, options),
+      '--model', getModel(request), '--output-format', 'stream-json', '--disable-slash-commands',
+      // Without a shared server, ending the process also ends the agent.
+      '--no-server',
+      // Tool servers can only be given in a file. A folder of its own keeps that file out of the user's project.
+      '--add-dir', request.setupFolder,
+      ...readable.flatMap((x) => ['--add-dir', x]),
+      ...options.codeArgs,
+      ...(readable.length > 0 ? ['--settings', getReadSettings(readable, options)]
+        : options.codeRules ? ['--settings', getSettings(request, options)] : []),
+      ...(request.externalId === null ? [] : ['--conversation', request.externalId])
+    ]
+  },
   getSetupFiles: ({ tools, servers }) => ({
     '.agents/mcp_config.json': JSON.stringify({
       mcpServers: {
@@ -50,11 +60,32 @@ function getSettings(request: AgentRequest, options: ProviderOptions): string {
     permissions: {
       allow: [
         ...options.codeRules!.allow, ...rules.flatMap((x) => x.allow), ...toRules(TOOL_SERVER, request.orchestratorTools),
-        ...Object.entries(request.servers).flatMap(([name, x]) => toRules(name, x.allowedTools))
+        ...Object.entries(request.servers).flatMap(([name, x]) => toRules(name, x.allowedTools)),
+        ...(request.granted ?? []).map(({ action, target }) => `${action === 'command' ? action : `${action}_file`}(${target})`)
       ],
       deny: [
         ...options.codeRules!.deny, ...rules.flatMap((x) => x.deny), ...getLimits(request, options),
         ...Object.entries(request.closedTools).flatMap(([name, x]) => toRules(name, x))
+      ]
+    }
+  })
+}
+
+function getReadSettings(readable: string[], options: ProviderOptions): string {
+  const safeGit = readable.filter((x) => !UNSAFE_RULE_PATH.test(x))
+  const quote = (path: string) => (/\s/.test(path) ? `"${path}"` : path)
+  return JSON.stringify({
+    permissions: {
+      allow: [
+        ...options.readRules!.allow,
+        ...readable.map((x) => `read_file(${x})`),
+        ...safeGit.map((x) => `command(git -C ${quote(x)} status)`)
+      ],
+      deny: [
+        ...options.readRules!.deny,
+        ...readable.map((x) => `write_file(${x})`),
+        ...safeGit.flatMap((x) => GIT_CLOSED_COMMANDS.map((command) => `command(git -C ${quote(x)} ${command})`)),
+        ...options.limits.builds
       ]
     }
   })
@@ -115,6 +146,8 @@ export class AntigravityStreamParser implements AgentStreamParser {
   // Step numbers can start again in a later run, so every run gets its own prefix.
   private readonly runId = randomUUID().slice(0, 8)
   private endsWithText = false
+  // The command of the latest step, when that step ran one.
+  private lastCommand: string | undefined
   private inputTokens: number
   private outputTokens: number
 
@@ -155,6 +188,7 @@ export class AntigravityStreamParser implements AgentStreamParser {
     } else if (type === 'tool') {
       const info = get(step, 'tool_info')
       const call = get(info, 'parameters')
+      this.lastCommand = getText(call, 'CommandLine')
       // Tools of a server are wrapped in a tool of their own.
       const isServerTool = getText(step, 'tool_name') === 'call_mcp_tool'
       const parameters = (isServerTool ? get(call, 'Arguments') : undefined) ?? call
@@ -193,7 +227,11 @@ export class AntigravityStreamParser implements AgentStreamParser {
     // The CLI reports success even when a missing permission ended the run without an answer.
     const denied = new Set(getList(result, 'denied_actions').map((x) => getText(x, 'action')))
     return !this.endsWithText && denied.size > 0
-      ? [{ type: 'failed', error: `Stopped without an answer, because this permission is missing: ${[...denied].join(', ')}` }]
+      ? [{
+          type: 'failed', error: `Stopped without an answer, because this permission is missing: ${[...denied].join(', ')}`,
+          // The call that ended the run was the last one.
+          ...(denied.has('command') && this.lastCommand && { missing: { action: 'command', target: this.lastCommand } })
+        }]
       : []
   }
 }
@@ -215,4 +253,9 @@ function parseQuota(output: string): QuotaWindow[] {
 
 function readState(state: string | undefined): StepState {
   return state === 'ACTIVE' ? 'running' : state === 'ERROR' ? 'failed' : 'done'
+}
+
+// Antigravity names the effort at the end of the model name.
+function getModel({ model, effort }: AgentRequest): string {
+  return effort ? `${model.replace(EFFORT_SUFFIX, '')}-${effort}` : model
 }

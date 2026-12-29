@@ -1,7 +1,7 @@
 import type { AgentInfo, SessionInput } from '../../shared/types'
 import { CodeSettings } from './CodeSettings'
 
-export const emptySession: SessionInput = { agentId: '', prompt: '', kind: 'general', folder: null }
+export const emptySession: SessionInput = { agentId: '', prompt: '', folder: null }
 
 interface NewSessionPageProps {
   input: SessionInput
@@ -14,6 +14,8 @@ interface NewSessionPageProps {
 }
 
 export function NewSessionPage({ input, agents, projects, isStarting, onChange, onPickFolder, onStart }: NewSessionPageProps) {
+  const canStart = !isStarting && input.prompt.trim() !== '' && input.agentId !== ''
+
   return (
     <main className="newSession">
       <textarea
@@ -22,6 +24,12 @@ export function NewSessionPage({ input, agents, projects, isStarting, onChange, 
         placeholder="Ajan ne yapsın?"
         aria-label="Görev"
         onChange={(x) => onChange({ prompt: x.target.value })}
+        onKeyDown={(x) => {
+          if (x.key === 'Enter' && !x.shiftKey && !x.nativeEvent.isComposing) {
+            x.preventDefault()
+            if (canStart) onStart()
+          }
+        }}
       />
 
       <div className="agentChoice" role="radiogroup" aria-label="Model">
@@ -40,9 +48,12 @@ export function NewSessionPage({ input, agents, projects, isStarting, onChange, 
         ))}
       </div>
 
-      <CodeSettings kind={input.kind} folder={input.folder} projects={projects} projectFolder={null} onChange={onChange} onPickFolder={onPickFolder} />
+      <CodeSettings folder={input.folder} projects={projects} listFolder={null} onChange={onChange} onPickFolder={onPickFolder} />
+      {input.folder === null && (
+        <p className="muted">Klasör seçmezsen ajan boş bir klasörde çalışır. Notlarını ve projelerini okuyabilir, değiştiremez.</p>
+      )}
 
-      <button className="primary" disabled={isStarting || !input.prompt.trim() || !input.agentId} onClick={onStart}>
+      <button className="primary" disabled={!canStart} onClick={onStart}>
         Başlat
       </button>
     </main>

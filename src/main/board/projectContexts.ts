@@ -1,8 +1,8 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync,readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import type { ListContext } from '../../shared/types'
 import type { AgentOptions } from '../agents/options'
-import { expandHome, resolveProject } from './appFolders'
+import { collectReadable, expandHome, isSameOrInside, isUnreachable, resolveProject, resolveReadable } from './appFolders'
 import { BoardError } from './boardError'
 
 // About 100,000 tokens. More would leave the agent little room for the task itself.
@@ -30,7 +30,8 @@ interface Source {
 
 // Every provider has a folder with notes of its own. The projects are next to them and shared by all providers.
 // A list belongs to the project with its name.
-// The only change ever made to the files is adding a decision the user approved.
+// The only changes ever made to the files are adding a decision the user approved, and creating empty notes
+// for a new project when the user asks for it.
 export class ProjectContexts {
   private readonly options: AgentOptions
 
@@ -52,11 +53,65 @@ export class ProjectContexts {
 
   describe(listName: string): ListContext {
     const project = this.findProject(listName)
-    return { source: project?.name ?? null, projectFolder: project ? findProjectFolder(project) : null }
+    const folders = project ? findProjectFolder(project) : { projectFolder: null, missingFolder: null }
+    // Without code, the agents work where the notes of the project are.
+    const folder = folders.projectFolder ?? folders.missingFolder ?? this.findNotesFolder(listName)
+    return { source: project?.name ?? null, ...folders, folder }
   }
 
-  // The notes of the provider, and those of the project when there is one.
-  read(listName: string | null, provider: string): Preface | null {
+  // Folders with notes that a general session without a project may read and search.
+  getNotesFolders(): string[] {
+    const main = resolveReadable(this.options.mainFolder)
+    const realMain = main && realpathSync(main)
+    const outsideProjects = this.listProjects()
+      .map((x) => this.findSource(`${this.options.projectsFolder}/${x}`)?.path ?? null)
+      .filter((x) => {
+        const path = resolveReadable(x)
+        return path !== null && (!realMain || !isSameOrInside(realpathSync(path), realMain))
+      })
+    const fallbacks = main
+      ? []
+      : [this.getPath(this.options.projectsFolder), ...Object.values(this.options.providers).map((x) => this.getPath(x.folder))]
+    return collectReadable([main, ...fallbacks, ...outsideProjects])
+  }
+
+  // Tells a session without a project where the notes and the code folders are, so it can find them itself.
+  describeOverview(codeFolders: string[]): string | null {
+    const notesFolders = this.getNotesFolders()
+    const projects = this.getProjects().flatMap((name) => {
+      const source = this.findProject(name)
+      const notesPath = resolveReadable(source?.path ?? null)
+      const codePath = resolveReadable(source ? findProjectFolder(source).projectFolder : null)
+      return notesPath ? [{ name, notesPath, codePath }] : []
+    })
+    const listedCode = new Set(projects.flatMap(({ codePath }) => (codePath ? [realpathSync(codePath)] : [])))
+    const otherCode = codeFolders.filter((x) => !listedCode.has(realpathSync(x)))
+    if (notesFolders.length === 0 && projects.length === 0 && otherCode.length === 0) {
+      return null
+    }
+
+    return [
+      'This session belongs to no single project. You may read and search these folders (read-only):',
+      ...notesFolders.map((x) => `- Main folder with notes: ${x}`),
+      ...(projects.length > 0
+        ? [
+            'Projects with notes:',
+            ...projects.map(({ name, notesPath, codePath }) =>
+              `- ${name}: notes in ${notesPath}${codePath ? `, code in ${codePath}` : ''}`)
+          ]
+        : []),
+      ...(otherCode.length > 0
+        ? [
+            projects.length > 0 ? 'Other code folders:' : 'Code folders:',
+            ...otherCode.map((x) => `- ${x}`)
+          ]
+        : [])
+    ].join('\n')
+  }
+
+  // The notes of the provider, and those of the project when there is one. The agent may change the files in
+  // "workFolder", which is null when it may change none.
+  read(listName: string | null, provider: string, workFolder: string | null = null): Preface | null {
     const own = this.findSource(this.options.providers[provider].folder)
     const project = listName === null ? null : this.findProject(listName)
     const parts = [
@@ -68,14 +123,43 @@ export class ProjectContexts {
       return null
     }
 
+    const canChange = project !== null && workFolder !== null && isSameOrInside(project.path, workFolder)
     const text = [
-      ...parts, 'The notes were read just now. You can not change these files here, whatever they say about keeping them up to date.'
+      ...parts, canChange
+        ? 'The notes were read just now. The project notes are files of your current folder: change them only when the task asks ' +
+          'for it. You can not change the other files of notes.'
+        : 'The notes were read just now. You can not change these files here, whatever they say about keeping them up to date.'
     ].join('\n\n')
     if (text.length > MAX_LENGTH) {
       throw new BoardError('contextTooLarge')
     }
 
     return { source: [own, project].filter((x) => x !== null).map((x) => x.name).join(' · '), text }
+  }
+
+  // The folder of a new project with an empty file of notes. What is already there stays as it is.
+  createProject(listName: string): void {
+    if (!isFolderName(listName)) {
+      throw new BoardError('invalidFolderName')
+    }
+
+    const path = this.getPath(this.findProjectName(listName) ?? `${this.options.projectsFolder}/${listName}`)
+    const file = join(path, MEMORY_FILE)
+    try {
+      mkdirSync(path, { recursive: true })
+      // A link is not listed as a project, so its notes would never be read.
+      if (!lstatSync(path).isDirectory()) {
+        throw new Error(`${path} is not a folder`)
+      }
+
+      if (!statSync(file, { throwIfNoEntry: false })?.isFile()) {
+        // Fails instead of writing over something that has this name.
+        writeFileSync(file, '', { flag: 'wx' })
+      }
+    } catch (error) {
+      console.error(`Creating the project folder ${path} failed`, error)
+      throw new BoardError('folderNotCreated')
+    }
   }
 
   // Everything already in the file stays as it is.
@@ -98,9 +182,20 @@ export class ProjectContexts {
   }
 
   private findProject(listName: string): Source | null {
-    // Compared with the folders that exist, so a name can not lead out of the main folder.
+    const name = this.findProjectName(listName)
+    return name ? this.findSource(name) : null
+  }
+
+  // The folder of the project with the name of the list, also when it has no notes yet.
+  private findNotesFolder(listName: string): string | null {
+    const name = this.findProjectName(listName)
+    return name ? resolveProject(this.getPath(name)) : null
+  }
+
+  // Compared with the folders that exist, so a name can not lead out of the main folder.
+  private findProjectName(listName: string): string | null {
     const folder = this.listProjects().find((x) => x.toLowerCase() === listName.toLowerCase())
-    return folder ? this.findSource(`${this.options.projectsFolder}/${folder}`) : null
+    return folder ? `${this.options.projectsFolder}/${folder}` : null
   }
 
   private findSource(name: string): Source | null {
@@ -123,6 +218,11 @@ export class ProjectContexts {
   }
 }
 
+// A single folder that is not hidden, with a name that macOS and Windows both accept.
+function isFolderName(name: string): boolean {
+  return !/[\\/:*?"<>|\x00-\x1f]/.test(name) && !name.startsWith('.') && !name.endsWith('.')
+}
+
 // The newest decision comes first, right below the heading.
 function insertDecision(notes: string, line: string): string {
   const lines = notes.trimEnd().split('\n')
@@ -136,15 +236,20 @@ function readNotes({ files }: Source): string {
   return files.map((x) => `File: ${x}\n\n${readFileSync(x, 'utf8').trim()}`).join('\n\n')
 }
 
-function findProjectFolder({ files }: Source): string | null {
+// The first folder of the notes that agents may work in. Without one, the first that can not be reached.
+function findProjectFolder({ files }: Source): Pick<ListContext, 'projectFolder' | 'missingFolder'> {
+  let missingFolder: string | null = null
   for (const file of files) {
     for (const match of readFileSync(file, 'utf8').matchAll(PROJECT_FOLDER)) {
-      const folder = resolveProject(match[1] ?? match[2])
-      if (folder) {
-        return folder
+      const named = match[1] ?? match[2]
+      const projectFolder = resolveProject(named)
+      if (projectFolder) {
+        return { projectFolder, missingFolder: null }
       }
+
+      missingFolder ??= isUnreachable(named) ? expandHome(named.trim()) : null
     }
   }
 
-  return null
+  return { projectFolder: null, missingFolder }
 }

@@ -6,16 +6,25 @@ interface AddBoxProps {
   placeholder: string
   // Shown below the box, limited to what fits the typed text.
   suggestions?: string[]
-  onAdd(text: string): Promise<boolean>
+  // Label of a checkbox below the text, off for every new entry.
+  option?: string
+  onAdd(text: string, isChecked: boolean): Promise<boolean>
 }
 
 // A button that turns into a text box. Stays open, so several things can be added in a row.
-export function AddBox({ label, placeholder, suggestions = [], onAdd }: AddBoxProps) {
+export function AddBox({ label, placeholder, suggestions = [], option, onAdd }: AddBoxProps) {
   const [draft, setDraft] = useState<string | null>(null)
+  const [isChecked, setIsChecked] = useState(false)
+
+  function close() {
+    setDraft(null)
+    setIsChecked(false)
+  }
 
   async function add() {
-    if (draft?.trim() && (await onAdd(draft))) {
+    if (draft?.trim() && (await onAdd(draft, isChecked))) {
       setDraft('')
+      setIsChecked(false)
     }
   }
 
@@ -36,20 +45,26 @@ export function AddBox({ label, placeholder, suggestions = [], onAdd }: AddBoxPr
         onChange={(x) => setDraft(x.target.value)}
         onKeyDown={(x) => {
           if (x.key === 'Escape') {
-            setDraft(null)
+            close()
           } else if (x.key === 'Enter' && !x.nativeEvent.isComposing) {
             x.preventDefault()
             void add()
           }
         }}
       />
+      {option && (
+        <label className="draftOption">
+          <input type="checkbox" checked={isChecked} onChange={(x) => setIsChecked(x.target.checked)} />
+          {option}
+        </label>
+      )}
       <div className="buttons">
         <button className="primary" onClick={() => void add()}>Ekle</button>
-        <button className="plain" onClick={() => setDraft(null)}>Vazgeç</button>
+        <button className="plain" onClick={close}>Vazgeç</button>
       </div>
       {matches.length > 0 && (
         <div className="suggestions">
-          {matches.map((x) => <button key={x} className="soft" onClick={() => void onAdd(x)}>{x}</button>)}
+          {matches.map((x) => <button key={x} className="soft" onClick={() => void onAdd(x, isChecked)}>{x}</button>)}
         </div>
       )}
     </div>

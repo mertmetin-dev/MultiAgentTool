@@ -1,10 +1,19 @@
-import type { Permissions } from '../../shared/types'
+import type { PermissionRequest, Permissions } from '../../shared/types'
 import type { PermissionRule, ProviderOptions } from './options'
 import type { AgentRequest } from './provider'
 
-// What the settings open and block for this run. Empty for general cards, which have no tools that could be opened.
-export function getPermissionRules({ kind, permissions }: AgentRequest, { codePermissions }: ProviderOptions): PermissionRule[] {
-  return kind === 'code' && codePermissions
+// Only an agent with the whole project. One that shares it, or reads all projects, was limited on purpose.
+export function canAsk({ writable, orchestratorTools, readable = [] }: Pick<AgentRequest, 'writable' | 'orchestratorTools' | 'readable'>): boolean {
+  return writable === null && orchestratorTools.length === 0 && readable.length === 0
+}
+
+export function describePermission({ action, target }: PermissionRequest): string {
+  return action === 'command' ? `run the command \`${target}\`` : `${action === 'read' ? 'read' : 'change'} ${target}`
+}
+
+// What the settings open and block for this run.
+export function getPermissionRules({ permissions }: AgentRequest, { codePermissions }: ProviderOptions): PermissionRule[] {
+  return codePermissions
     ? Object.entries(codePermissions).map(([name, rules]) => (permissions[name as keyof Permissions] ? rules.open : rules.blocked))
     : []
 }
@@ -12,7 +21,11 @@ export function getPermissionRules({ kind, permissions }: AgentRequest, { codePe
 // Adds to the prompt what the agent may do, so it does not lose time with calls that are refused.
 // Sent with every message, because the settings can change between two messages.
 export function addRules(request: AgentRequest, options: ProviderOptions): string {
-  if (request.kind !== 'code' || !options.codeNote) {
+  if ((request.readable?.length ?? 0) > 0) {
+    return options.readNote ? `${request.prompt}\n\n${options.readNote}` : request.prompt
+  }
+
+  if (!options.codeNote) {
     return request.prompt
   }
 
@@ -20,7 +33,9 @@ export function addRules(request: AgentRequest, options: ProviderOptions): strin
   const limits = describeLimits(request)
   const servers = Object.entries(request.servers).map(([name, { allowedTools }]) =>
     `Of the MCP server ${name}, only these tools are open: ${allowedTools.join(', ') || 'none'}.`)
-  return `${request.prompt}\n\n${[options.codeNote, ...notes, ...limits, ...servers].filter(Boolean).join(' ')}`
+  const granted = request.granted?.length ? `The user also allowed you to ${request.granted.map(describePermission).join(', to ')}.` : ''
+  const ask = canAsk(request) ? options.askNote : ''
+  return `${request.prompt}\n\n${[options.codeNote, ...notes, ...limits, ...servers, granted, ask].filter(Boolean).join(' ')}`
 }
 
 function describeLimits({ writable, canBuild }: AgentRequest): string[] {

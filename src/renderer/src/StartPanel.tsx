@@ -1,4 +1,3 @@
-import { useState } from 'react'
 import type { AgentInfo, CardView } from '../../shared/types'
 
 interface StartPanelProps {
@@ -6,20 +5,12 @@ interface StartPanelProps {
   agent: AgentInfo
   note: string
   onNoteChange(text: string): void
-  onSend(): Promise<void>
+  onSend(): void
   onCancel(): void
 }
 
 // Asks for more information after a card was dropped on an agent. The agent starts only when the user sends it.
 export function StartPanel({ card, agent, note, onNoteChange, onSend, onCancel }: StartPanelProps) {
-  const [isStarting, setIsStarting] = useState(false)
-
-  async function send() {
-    setIsStarting(true)
-    await onSend()
-    setIsStarting(false)
-  }
-
   return (
     <footer className="startPanel" aria-label="Ajana gönder">
       <div className="startAgent">
@@ -34,14 +25,19 @@ export function StartPanel({ card, agent, note, onNoteChange, onSend, onCancel }
       <textarea
         autoFocus
         value={note}
-        readOnly={isStarting}
         placeholder="Bu notla ilgili ajana ek bilgi (isteğe bağlı)"
         aria-label="Ek bilgi"
         onChange={(x) => onNoteChange(x.target.value)}
+        onKeyDown={(x) => {
+          if (x.key === 'Enter' && !x.shiftKey && !x.nativeEvent.isComposing) {
+            x.preventDefault()
+            onSend()
+          }
+        }}
       />
       <div className="buttons">
-        <button className="plain" disabled={isStarting} onClick={onCancel}>Vazgeç</button>
-        <button className="primary" disabled={isStarting} onClick={() => void send()}>Gönder</button>
+        <button className="plain" onClick={onCancel}>Vazgeç</button>
+        <button className="primary" onClick={onSend}>Gönder</button>
       </div>
     </footer>
   )

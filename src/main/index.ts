@@ -1,10 +1,14 @@
 import { join } from 'node:path'
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
-import type { BoardApi, BoardEvent, BoardSnapshot, CardInput, Permissions, Result, SessionInput } from '../shared/types'
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron'
+import type {
+  AppearanceSettings, BoardApi, BoardEvent, BoardSnapshot, CardInput, Effort, GitPermission, ListColor, PermissionChoice, Permissions,
+  Result, SessionInput
+} from '../shared/types'
 import { antigravityProvider } from './agents/antigravity'
 import { claudeProvider } from './agents/claude'
 import { type AgentOptions, loadAgentOptions } from './agents/options'
 import { AgentRunner } from './board/agentRunner'
+import { AppearanceStore } from './board/appearanceStore'
 import { AppFolders } from './board/appFolders'
 import { BoardError } from './board/boardError'
 import { BoardService } from './board/boardService'
@@ -12,9 +16,14 @@ import { BoardTools } from './board/boardTools'
 import { getSearchPath } from './board/commandLocator'
 import { Connections } from './board/connections'
 import { Database } from './board/database'
+import { EffortStore } from './board/effortStore'
 import { OrchestratorStore } from './board/orchestratorStore'
 import { PermissionStore } from './board/permissions'
 import { ProjectContexts } from './board/projectContexts'
+import { openWhenEnded, Updater } from './updater'
+
+// Set while building, see electron.vite.config.mts.
+declare const __SOURCE_FOLDER__: string
 
 const STOP_TIMEOUT = 5000
 
@@ -48,6 +57,7 @@ async function start(): Promise<void> {
       proposeDecision: (cardId, listId, text) => board.proposeDecision(cardId, listId, text),
       getServers: () => connections.getServers(),
       proposeConnection: (...proposal) => board.proposeConnection(...proposal),
+      requestPermission: (...request) => board.requestPermission(...request),
       orchestrator: {
         describeTools: () => board.orchestrator.describeTools(),
         callTool: (...call) => board.orchestrator.callTool(...call)
@@ -56,13 +66,35 @@ async function start(): Promise<void> {
     const runner = new AgentRunner(
       db, options, { claude: claudeProvider, antigravity: antigravityProvider }, folders, tools, connections, publish)
     const contexts = new ProjectContexts(options)
+    const appearance = new AppearanceStore(folders.appearance)
     const board = new BoardService(
-      db, runner, options, contexts, connections, new PermissionStore(folders.permissions), new OrchestratorStore(folders.orchestrator, options), publish)
+      db, runner, options, contexts, connections, new PermissionStore(folders.permissions),
+      new OrchestratorStore(folders.orchestrator, options), new EffortStore(folders.efforts, options), appearance, publish)
 
+    nativeTheme.themeSource = appearance.read().theme
     await tools.open()
-    registerApi(board, options, contexts)
+    const updater = new Updater({
+      source: __SOURCE_FOLDER__,
+      isSupported: app.isPackaged && process.platform === 'darwin',
+      execPath: process.execPath,
+      applications: '/Applications',
+      arch: process.arch,
+      isBusy: () => runner.runningCount > 0 || board.orchestrator.describe().length > 0,
+      block: (isBlocked) => {
+        runner.isBlocked = isBlocked
+      },
+      trash: (path) => shell.trashItem(path),
+      restart: (path) => {
+        openWhenEnded(path)
+        app.quit()
+      },
+      publish: (update) => publish({ type: 'update', update })
+    })
+    app.on('will-quit', () => updater.stop())
+    registerApi(board, options, contexts, updater)
     // The notes and the settings may have been changed in another program.
     app.on('browser-window-focus', () => {
+      nativeTheme.themeSource = appearance.read().theme
       board.publishLists()
       board.publishProjects()
       board.publishSettings()
@@ -117,11 +149,13 @@ function createWindow(): void {
   }
 }
 
-function registerApi(board: BoardService, options: AgentOptions, contexts: ProjectContexts): void {
+function registerApi(board: BoardService, options: AgentOptions, contexts: ProjectContexts, updater: Updater): void {
+  handle('installUpdate', () => updater.install())
   handle('load', (): BoardSnapshot => ({
+    update: updater.getState(),
     lists: board.getLists(),
-    agents: options.list.map(({ id, name, provider }) => ({
-      id, name, provider: options.providers[provider].name, color: options.providers[provider].color
+    agents: options.list.map(({ id, name, provider, efforts }) => ({
+      id, name, provider: options.providers[provider].name, color: options.providers[provider].color, efforts
     })),
     projects: board.getProjects(),
     listNames: contexts.getProjects(),
@@ -130,8 +164,9 @@ function registerApi(board: BoardService, options: AgentOptions, contexts: Proje
     settings: board.getSettings()
   }))
   handle('getSessions', (cardId: number) => board.getSessions(cardId))
-  handle('addList', (name: string) => board.addList(name))
+  handle('addList', (name: string, createFolder: boolean) => board.addList(name, createFolder))
   handle('renameList', (listId: number, name: string) => board.renameList(listId, name))
+  handle('setListColor', (listId: number, color: ListColor | null) => board.setListColor(listId, color))
   handle('moveList', (listId: number, index: number) => board.moveList(listId, index))
   handle('removeList', (listId: number) => board.removeList(listId))
   handle('create', (listId: number, title: string) => void board.create(listId, { title, description: '' }))
@@ -147,9 +182,16 @@ function registerApi(board: BoardService, options: AgentOptions, contexts: Proje
   handle('reply', (cardId: number, text: string) => board.reply(cardId, text))
   handle('stop', (cardId: number) => board.stop(cardId))
   handle('decide', (decisionId: number, isApproved: boolean) => board.decide(decisionId, isApproved))
+  handle('setAppearance', (change: Partial<AppearanceSettings>) => {
+    nativeTheme.themeSource = board.setAppearance(change).theme
+  })
   handle('setPermission', (name: keyof Permissions, isOpen: boolean) => board.setPermission(name, isOpen))
+  handle('setProjectPermission', (listId: number, name: GitPermission, choice: PermissionChoice) =>
+    board.setProjectPermission(listId, name, choice))
+  handle('setEffort', (agentId: string, effort: Effort) => board.setEffort(agentId, effort))
   handle('setTool', (server: string, tool: string, isOpen: boolean) => board.setTool(server, tool, isOpen))
-  handle('setOrchestrator', (listId: number, agentId: string) => board.setOrchestrator(listId, agentId))
+  handle('refreshQuotas', () => board.refreshQuotas())
+  handle('setOrchestrator',(listId: number, agentId: string) => board.setOrchestrator(listId, agentId))
   handle('setMaxAgents', (count: number) => board.setMaxAgents(count))
   handle('pickFolder', async () => {
     const result = await dialog.showOpenDialog(window!, { properties: ['openDirectory', 'createDirectory'] })

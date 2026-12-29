@@ -10,7 +10,9 @@ export class AppFolders {
   // All tools of those servers, as agents reported them.
   readonly knownTools: string
   readonly permissions: string
+  readonly efforts: string
   readonly orchestrator: string
+  readonly appearance: string
 
   constructor(data: string) {
     this.data = data
@@ -18,13 +20,19 @@ export class AppFolders {
     this.connections = join(data, 'mcp.json')
     this.knownTools = join(data, 'mcp-tools.json')
     this.permissions = join(data, 'permissions.json')
+    this.efforts = join(data, 'efforts.json')
     this.orchestrator = join(data, 'orchestrator.json')
+    this.appearance = join(data, 'appearance.json')
     mkdirSync(data, { recursive: true })
   }
 
-  // General tasks run in an empty folder of their own, away from the user's files.
+  getWorkspace(cardId: number): string {
+    return join(this.data, 'workspaces', String(cardId))
+  }
+
+  // A session without a folder works in an empty one of its own, away from the user's files.
   createWorkspace(cardId: number): string {
-    const folder = join(this.data, 'workspaces', String(cardId))
+    const folder = this.getWorkspace(cardId)
     mkdirSync(folder, { recursive: true })
     return folder
   }
@@ -86,16 +94,57 @@ function tryRealpath(path: string): string | null {
   }
 }
 
+// A full path to a folder that is not there now, or that the app is not allowed to look at.
+export function isUnreachable(folder: string): boolean {
+  const expanded = expandHome(folder.trim())
+  return isAbsolute(expanded) && !isDirectory(expanded)
+}
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 // Returns the full path, or null when agents must not work there.
 export function resolveProject(folder: string | null): string | null {
   const expanded = expandHome(folder?.trim() ?? '')
-  if (!isAbsolute(expanded) || !statSync(expanded, { throwIfNoEntry: false })?.isDirectory()) {
+  if (!isAbsolute(expanded) || !isDirectory(expanded)) {
     return null
   }
 
   // The home folder and everything above it is too much to hand over to an agent.
   const path = resolve(expanded)
   return isSameOrInside(homedir(), path) ? null : path
+}
+
+// Returns the full path when an agent may read the folder, or null for the home folder and hidden folders.
+export function resolveReadable(folder: string | null): string | null {
+  const path = resolveProject(folder)
+  const real = path && tryRealpath(path)
+  const realHome = tryRealpath(homedir()) ?? homedir()
+  return path && real && !isSameOrInside(realHome, real) && !hasHiddenPart(path) && !hasHiddenPart(real) ? path : null
+}
+
+export function collectReadable(folders: (string | null)[]): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const candidate of folders) {
+    const path = resolveReadable(candidate)
+    const target = path && tryRealpath(path)
+    if (path && target && !seen.has(target)) {
+      seen.add(target)
+      result.push(path)
+    }
+  }
+
+  return result
+}
+
+function hasHiddenPart(path: string): boolean {
+  return path.split(/[\\/]/).some((x) => x.startsWith('.'))
 }
 
 export function expandHome(path: string): string {

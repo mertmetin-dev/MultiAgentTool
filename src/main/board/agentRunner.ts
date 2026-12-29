@@ -3,9 +3,10 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import type { BoardEvent, CardView, QuotaWindow, SessionView, StepView } from '../../shared/types'
+import type { BoardEvent, CardView, Effort, PermissionRequest, QuotaWindow, SessionView, StepView } from '../../shared/types'
 import type { AgentDefinition, AgentOptions, ProviderOptions } from '../agents/options'
 import type { AgentAccess, AgentProvider, AgentRequest, AgentStreamParser, AgentUpdate, StepUpdate } from '../agents/provider'
+import { canAsk } from '../agents/rules'
 import { type AppFolders, isSameOrInside, resolveProject } from './appFolders'
 import { BoardError } from './boardError'
 import type { BoardTools, ToolAccess } from './boardTools'
@@ -33,12 +34,17 @@ interface Run {
 // Starts the command-line tools, follows their output and stores every step.
 export class AgentRunner {
   private readonly runs = new Map<number, Run>()
-  // What is known about the quota of every provider, and when it was asked for.
-  private readonly quotas = new Map<string, { windows: QuotaWindow[]; checkedAt: number }>()
+  // What is known about the quota of every provider, when it was asked for, and whether that answer still counts.
+  private readonly quotas = new Map<string, { windows: QuotaWindow[]; checkedAt: number; isKnown: boolean }>()
+  private readonly quotaReads = new Map<string, Promise<void>>()
   // Called after every run, when the card can be used again.
   onEnded: (session: SessionView) => void = () => {}
+  // Called when a missing permission ended a run. Returns whether the user is asked for it, so that it is no failure.
+  onMissing: (cardId: number, request: PermissionRequest) => boolean = () => false
   // True when the app quits. Nothing starts from then on.
   isClosing = false
+  // True while the app is being replaced by an update.
+  isBlocked = false
 
   constructor(
     private readonly db: Database,
@@ -54,6 +60,11 @@ export class AgentRunner {
     return this.runs.size
   }
 
+  // Where a card without a folder is worked on.
+  getWorkspace(cardId: number): string {
+    return this.folders.getWorkspace(cardId)
+  }
+
   isRunning(cardId: number): boolean {
     return this.runs.has(cardId)
   }
@@ -66,19 +77,43 @@ export class AgentRunner {
   // By the name of the provider. Providers without an answer are missing.
   async readQuotas(): Promise<Record<string, QuotaWindow[]>> {
     const used = new Set(this.options.list.map((x) => x.provider))
-    await Promise.all([...used]
-      .filter((x) => Date.now() - (this.quotas.get(x)?.checkedAt ?? 0) > QUOTA_AGE)
-      .map((x) => this.updateQuota(x, this.providers[x])))
+    await Promise.all([...used].map((x) => this.refreshQuota(x)))
     return Object.fromEntries([...this.quotas].map(([name, { windows }]) => [this.options.providers[name].name, windows]))
+  }
+
+  // Resolves when the quota of the provider has been read again. Null when there is nothing to wait for.
+  refreshQuota(providerName: string): Promise<void> | null {
+    const pending = this.quotaReads.get(providerName)
+    if (pending) {
+      return pending
+    }
+
+    const provider = this.providers[providerName]
+    return provider.quota && Date.now() - (this.quotas.get(providerName)?.checkedAt ?? 0) > QUOTA_AGE
+      ? this.updateQuota(providerName, provider)
+      : null
+  }
+
+  // Publishes what is known about every provider, also when it was not read again.
+  async refreshQuotas(): Promise<void> {
+    await this.readQuotas()
+    for (const providerName of this.quotas.keys()) {
+      this.publishQuota(providerName)
+    }
+  }
+
+  // The window with the least left. Null when the quota can not be read.
+  getFullestWindow(providerName: string): QuotaWindow | null {
+    const known = this.quotas.get(providerName)
+    return known?.isKnown ? known.windows.reduce((a, b) => (b.utilization > a.utilization ? b : a), known.windows[0]) ?? null : null
   }
 
   // Sends the prompt to the agent. Continues the given session, or starts a new one when it is null.
   async start(
     card: CardView, agent: AgentDefinition, prompt: string, previous: SessionRow | null, preface: Preface | null,
-    access: AgentAccess, isOrchestrated = false
+    access: AgentAccess, isOrchestrated = false, effort: Effort | null = null
   ): Promise<void> {
-    // A conversation can only be continued in the folder it started in.
-    const folder = card.kind === 'code' ? resolveProject(previous?.folder ?? card.folder) : this.folders.createWorkspace(card.id)
+    const folder = card.folder === null ? this.folders.createWorkspace(card.id) : resolveProject(card.folder)
     if (folder === null) {
       throw new BoardError('folderNotFound')
     }
@@ -86,7 +121,7 @@ export class AgentRunner {
     const provider = this.providers[agent.provider]
     const run = this.reserve(card, folder, access, isOrchestrated)
     const request: AgentRequest = {
-      model: agent.model, kind: card.kind, prompt: preface ? `${preface.text}\n\n${prompt}` : prompt, externalId: previous?.externalId ?? null,
+      model: agent.model, effort, prompt: preface ? `${preface.text}\n\n${prompt}` : prompt, externalId: previous?.externalId ?? null,
       folder, tools: run.tools, setupFolder: this.folders.getSetupFolder(card.id),
       ...access
     }
@@ -135,8 +170,12 @@ export class AgentRunner {
   }
 
   private reserve(
-    { id: cardId, listId, orchestrates }: CardView, folder: string, { writable, canBuild, orchestratorTools }: AgentAccess, isOrchestrated: boolean
+    { id: cardId, listId, orchestrates }: CardView, folder: string, { writable, canBuild, orchestratorTools, readable }: AgentAccess, isOrchestrated: boolean
   ): Run {
+    if (this.isBlocked) {
+      throw new BoardError('updating')
+    }
+
     if (this.runs.has(cardId)) {
       throw new BoardError('cardRunning')
     }
@@ -153,7 +192,9 @@ export class AgentRunner {
 
     const run: Run = {
       claims: toClaims(folder, claimed), isOrchestrated,
-      tools: this.tools.grant({ cardId, listId: listId ?? orchestrates, isOrchestrator: orchestratorTools.length > 0 }),
+      tools: this.tools.grant({
+        cardId, listId: listId ?? orchestrates, isOrchestrator: orchestratorTools.length > 0, canAsk: canAsk({ writable, orchestratorTools, readable })
+      }),
       stopRequested: false, completion: Promise.withResolvers()
     }
     this.runs.set(cardId, run)
@@ -195,7 +236,7 @@ export class AgentRunner {
     try {
       const closed = once(child, 'close')
       const errorOutput = readText(child.stderr!)
-      const parser = provider.createParser(session.inputTokens, session.outputTokens)
+      const parser = provider.createParser(session.inputTokens, session.outputTokens, request.closedTools)
 
       // The process can end before reading its input. Its exit code and error output explain why.
       child.stdin!.on('error', () => {})
@@ -203,7 +244,11 @@ export class AgentRunner {
 
       for await (const line of readLines(child.stdout!)) {
         for (const update of parseLine(parser, line)) {
-          error = update.type === 'failed' ? update.error : error
+          if (update.type === 'failed') {
+            const isAsked = update.missing !== undefined && !run.stopRequested && canAsk(request) && this.onMissing(session.cardId, update.missing)
+            error = isAsked ? error : update.error
+          }
+
           hasQuota ||= update.type === 'quota'
           this.apply(session, steps, providerName, update)
         }
@@ -230,36 +275,53 @@ export class AgentRunner {
       run.completion.resolve()
     }
 
+    // Asked before anyone hears that the agent ended, so whoever starts the next one waits for the answer.
+    const quotaRead = hasQuota ? null : this.updateQuota(providerName, provider)
     this.onEnded(toSessionView(session))
-    if (!hasQuota) {
-      await this.updateQuota(providerName, provider)
-    }
+    await quotaRead
   }
 
-  // Runs after an agent and before an orchestrator, never on a timer. A failure only leaves the old values.
-  private async updateQuota(providerName: string, { quota }: AgentProvider): Promise<void> {
+  // Runs after an agent and before an orchestrator or its agents, never on a timer. A failure leaves the old values
+  // on the board, but they do not count for starting agents any more.
+  private updateQuota(providerName: string, { quota }: AgentProvider): Promise<void> {
     if (!quota) {
-      return
+      return Promise.resolve()
     }
 
-    this.quotas.set(providerName, { windows: this.quotas.get(providerName)?.windows ?? [], checkedAt: Date.now() })
-    try {
-      const windows = quota.parse(await readOutput(this.options.providers[providerName].command, quota.args, this.folders.data))
-      this.saveQuota(providerName, windows)
-    } catch (error) {
-      console.warn(`Reading the quota of ${providerName} failed`, error)
-    }
+    const known = this.quotas.get(providerName)
+    this.quotas.set(providerName, { windows: known?.windows ?? [], checkedAt: Date.now(), isKnown: known?.isKnown ?? false })
+    const read = (async () => {
+      let isKnown = false
+      try {
+        const windows = quota.parse(await readOutput(this.options.providers[providerName].command, quota.args, this.folders.data))
+        this.saveQuota(providerName, windows)
+        isKnown = windows.length > 0
+      } catch (error) {
+        console.warn(`Reading the quota of ${providerName} failed`, error)
+      }
+
+      this.quotas.get(providerName)!.isKnown = isKnown
+      this.publishQuota(providerName)
+    })().finally(() => this.quotaReads.delete(providerName))
+    this.quotaReads.set(providerName, read)
+    return read
   }
 
-  // The output of a run does not say when a window starts again, so that is kept.
+  // The output of a run can leave out windows, or when they start again, so what was known is kept.
   private saveQuota(providerName: string, windows: QuotaWindow[]): void {
     const known = this.quotas.get(providerName)
-    const merged = new Map([...(known?.windows ?? []), ...windows].map((x) => [x.name, x]))
+    const readAt = new Date().toISOString()
+    const merged = new Map([...(known?.windows ?? []), ...windows.map((x) => ({ ...x, readAt }))].map((x) => [x.name, x]))
     this.quotas.set(providerName, {
       windows: [...merged.values()].map((x) => ({ ...known?.windows.find((y) => y.name === x.name), ...x })),
-      checkedAt: known?.checkedAt ?? 0
+      checkedAt: known?.checkedAt ?? 0,
+      isKnown: windows.length > 0 || (known?.isKnown ?? false)
     })
-    this.publish({ type: 'quota', provider: this.options.providers[providerName].name, windows })
+  }
+
+  private publishQuota(providerName: string): void {
+    const { windows, isKnown } = this.quotas.get(providerName)!
+    this.publish({ type: 'quota', provider: this.options.providers[providerName].name, windows, isFailed: !isKnown })
   }
 
   private apply(session: SessionRow, steps: Map<string, StepView>, providerName: string, update: AgentUpdate): void {
@@ -279,6 +341,7 @@ export class AgentRunner {
 
       case 'quota':
         this.saveQuota(providerName, update.windows)
+        this.publishQuota(providerName)
         break
 
       case 'serverTools':

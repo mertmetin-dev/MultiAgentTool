@@ -1,18 +1,28 @@
-import type { BoardEvent, BoardList, CardInput, CardView, McpServer, OrchestratorSettings, Permissions, SessionHistory, SessionInput, Settings } from '../../shared/types'
+import {
+  type AppearanceSettings, type BoardEvent, type BoardList, type CardInput, type CardView, type Effort, type GitPermission,
+  LIST_COLORS, type ListColor, type McpServer, type OrchestratorSettings, type PermissionChoice, type PermissionRequest,
+  type Permissions, type SessionHistory, type SessionInput, type Settings
+} from '../../shared/types'
 import type { AgentDefinition, AgentOptions } from '../agents/options'
 import type { AgentAccess } from '../agents/provider'
+import { describePermission } from '../agents/rules'
 import type { AgentRunner } from './agentRunner'
-import { getProjects, resolveProject } from './appFolders'
+import type { AppearanceStore } from './appearanceStore'
+import { collectReadable, getProjects, resolveProject } from './appFolders'
 import { BoardError } from './boardError'
 import type { ConnectionAnswer } from './boardTools'
 import { type Connections, isSame } from './connections'
 import type { Database, DecisionRow, SessionRow } from './database'
+import type { EffortStore } from './effortStore'
+import { findRequestProblem, isSameRequest } from './permissionRequests'
 import type { PermissionStore } from './permissions'
 import { type LaunchOptions, Orchestrator } from './orchestrator'
 import type { OrchestratorStore } from './orchestratorStore'
 import type { ProjectContexts } from './projectContexts'
 
 const MAX_TITLE_LENGTH = 80
+// The agent gets the answers of the user before this.
+const GO_ON = 'Go on with the task.'
 
 export class BoardService {
   readonly orchestrator: Orchestrator
@@ -25,19 +35,41 @@ export class BoardService {
     private readonly connections: Connections,
     private readonly permissions: PermissionStore,
     private readonly orchestrators: OrchestratorStore,
+    private readonly efforts: EffortStore,
+    private readonly appearance: AppearanceStore,
     private readonly publish: (event: BoardEvent) => void
   ) {
     db.closeInterrupted()
     this.orchestrator = new Orchestrator(db, runner, options, {
       launch: (...values) => this.launch(...values),
       describeTask: buildPrompt,
-      getFolder: (card) => (card.kind === 'code' ? resolveProject(this.withFolder(card).folder) : null),
-      getSettings: () => this.getOrchestratorSettings()
+      getFolder: (card) => resolveProject(card.folder ?? this.getListFolder(getListId(card))),
+      getSettings: () => this.getOrchestratorSettings(),
+      getEfforts: (agentId) => this.efforts.getOpen(agentId)
     }, publish)
+
+    runner.onMissing = (cardId, request) => this.requestPermission(cardId, request, '') === null
+    // An agent whose requests were answered while it still worked goes on at once. For its orchestrator it never ended.
+    const tellOrchestrator = runner.onEnded
+    runner.onEnded = (session) => {
+      if (runner.isClosing || session.state !== 'finished' || !this.canGoOn(session.id)) {
+        tellOrchestrator(session)
+        return
+      }
+
+      this.goOn(session.cardId).catch((error: unknown) => {
+        console.error(`Continuing card ${session.cardId} failed`, error)
+        tellOrchestrator(session)
+      })
+    }
   }
 
   getLists(): BoardList[] {
-    return this.db.getLists().map((x) => ({ ...x, context: this.contexts.describe(x.name) }))
+    return this.db.getLists().map((x) => ({
+      ...x,
+      color: x.color && LIST_COLORS.includes(x.color) ? x.color : null,
+      context: this.contexts.describe(x.name)
+    }))
   }
 
   getProjects(): string[] {
@@ -47,15 +79,33 @@ export class BoardService {
     ])
   }
 
-  addList(name: string): void {
-    this.db.addList(checkListName(name))
+  addList(name: string, createFolder = false): void {
+    const listName = checkListName(name)
+    // First, so there is no list without the folder the user asked for.
+    if (createFolder) {
+      this.contexts.createProject(listName)
+    }
+
+    const id = this.db.addList(listName)
+    this.permissions.removeProject(id)
     this.publishLists()
-    // They name an orchestrator for every list.
+    if (createFolder) {
+      this.publishProjects()
+    }
+
+    // They name an orchestrator and git permissions for every list.
     this.publishSettings()
   }
 
   renameList(id: number, name: string): void {
     this.db.renameList(id, checkListName(name))
+    this.publishLists()
+  }
+
+  setListColor(id: number, color: ListColor | null): void {
+    this.ensureListExists(id)
+    const valid = color && LIST_COLORS.includes(color) ? color : null
+    this.db.setListColor(id, valid)
     this.publishLists()
   }
 
@@ -73,11 +123,13 @@ export class BoardService {
 
     const orchestrator = this.db.findOrchestrator(id)
     this.db.removeList(id)
+    this.permissions.removeProject(id)
     if (orchestrator !== undefined) {
       this.publishCard(orchestrator)
     }
 
     this.publishLists()
+    this.publishSettings()
   }
 
   getCards(): CardView[] {
@@ -88,12 +140,9 @@ export class BoardService {
     return this.db.getHistory(cardId)
   }
 
-  // In a list with a project folder, new cards are meant for the code there.
   create(listId: number, input: Pick<CardInput, 'title' | 'description'> & Partial<CardInput>): CardView {
     this.ensureListExists(listId)
-    const projectFolder = this.getProjectFolder(listId)
-    const card: CardInput = { kind: projectFolder ? 'code' : 'general', folder: null, ...input }
-    return this.publishCard(this.db.addCard(listId, checkInput(card, projectFolder)))
+    return this.publishCard(this.db.addCard(listId, checkInput({ folder: null, ...input })))
   }
 
   update(id: number, input: CardInput): void {
@@ -101,7 +150,7 @@ export class BoardService {
     if (card) {
       ensureOnBoard(card)
       this.ensureIdle(id)
-      this.db.updateCard(id, checkInput(input, this.getProjectFolder(getListId(card))))
+      this.db.updateCard(id, checkInput(input))
       this.publishCard(id)
     }
   }
@@ -186,18 +235,20 @@ export class BoardService {
 
     ensureOnBoard(card)
     this.ensureIdle(id)
-    if (card.listId === null || resolveProject(this.getProjectFolder(card.listId)) === null) {
-      throw new BoardError('noProjectFolder')
+    // The agents of an orchestrator share a project, so a folder of their own would not do.
+    if (card.listId === null || resolveProject(this.getListFolder(card.listId)) === null) {
+      const list = this.getLists().find((x) => x.id === card.listId)
+      throw new BoardError(list?.context.missingFolder ? 'projectFolderMissing' : 'noProjectFolder')
     }
 
     await this.orchestrator.add(card.listId, id, note.trim())
   }
 
   // Starts a session without a card on the board. Only called when the user asks for it.
-  async startNew({ agentId, prompt, kind, folder }: SessionInput): Promise<number> {
+  async startNew({ agentId, prompt, folder }: SessionInput): Promise<number> {
     const agent = this.findAgent(agentId)
     const title = prompt.trim().split('\n', 1)[0].slice(0, MAX_TITLE_LENGTH)
-    const card = this.publishCard(this.db.addCard(null, checkInput({ title, description: '', kind, folder })))
+    const card = this.publishCard(this.db.addCard(null, checkInput({ title, description: '', folder })))
 
     try {
       await this.launch(card, agent, prompt.trim(), null)
@@ -245,7 +296,7 @@ export class BoardService {
       return false
     }
 
-    if (!this.db.getWaitingDecisions(cardId).some((x) => !x.connection && x.text === text)) {
+    if (!this.db.getWaitingDecisions(cardId).some((x) => !x.connection && !x.permission && x.text === text)) {
       this.db.addDecision(session.id, list.name, text, null)
       this.publishDecisions(cardId)
     }
@@ -275,11 +326,45 @@ export class BoardService {
     return 'proposed'
   }
 
-  // Only called when the user answers a proposal. Starts nothing.
-  decide(id: number, isApproved: boolean): void {
+  // Asks the user to open something for the session of the card. Returns why not, in words for the agent, or null.
+  requestPermission(cardId: number, request: PermissionRequest, reason: string): string | null {
+    const card = this.db.findCard(cardId)
+    const session = this.db.getLatestSession(cardId)
+    if (!card || !session) {
+      return 'This session does not exist any more.'
+    }
+
+    const listId = getListId(card)
+    const problem = findRequestProblem(request, this.permissions.resolve(listId))
+    if (problem !== null) {
+      return problem
+    }
+
+    const known = this.db.getRequests(session.id).findLast((x) => isSameRequest(x.permission, request))
+    if (known?.state === 'approved') {
+      return 'The user allowed this already. If it is still refused, end your turn: it opens with the next message you get.'
+    }
+
+    if (known?.state !== 'waiting') {
+      const agent = this.findAgent(session.agentId)
+      const isPrefix = request.action === 'command' && this.options.providers[agent.provider].matchesCommandStart === true
+      this.db.addDecision(
+        session.id, this.db.getLists().find((x) => x.id === listId)?.name ?? '', reason, null, { ...request, ...(isPrefix && { isPrefix }) })
+      this.publishDecisions(cardId)
+    }
+
+    return null
+  }
+
+  // Only called when the user answers a proposal. Starts nothing, except that an agent goes on with what it was allowed.
+  async decide(id: number, isApproved: boolean): Promise<void> {
     const decision = this.db.findDecision(id)
     if (decision?.state !== 'waiting') {
       return
+    }
+
+    if (decision.permission) {
+      return this.answerRequest(decision, isApproved)
     }
 
     if (isApproved && decision.connection) {
@@ -293,13 +378,83 @@ export class BoardService {
     this.publishDecisions(decision.cardId)
   }
 
+  // A running agent goes on when its turn ends.
+  private async answerRequest({ id, sessionId, cardId }: DecisionRow & { cardId: number }, isApproved: boolean): Promise<void> {
+    this.db.setDecisionState(id, isApproved ? 'approved' : 'rejected')
+    this.publishDecisions(cardId)
+    if (this.runner.isRunning(cardId)) {
+      return
+    }
+
+    if (!this.canGoOn(sessionId)) {
+      if (!this.hasWaitingRequest(sessionId)) {
+        this.orchestrator.tellRejected(cardId)
+      }
+
+      return
+    }
+
+    try {
+      await this.reply(cardId, GO_ON)
+    } catch (error) {
+      // Such as another agent in the same folder. The user can answer again later.
+      this.db.setDecisionState(id, 'waiting')
+      this.publishDecisions(cardId)
+      throw error
+    }
+  }
+
+  private hasWaitingRequest(sessionId: number): boolean {
+    return this.db.getRequests(sessionId).some((x) => x.state === 'waiting')
+  }
+
+  // Whether the user answered everything the agent asked for, and allowed something it does not know of yet.
+  private canGoOn(sessionId: number): boolean {
+    return !this.hasWaitingRequest(sessionId)
+      && this.db.getUnreportedDecisions(sessionId).some((x) => x.permission && x.state === 'approved')
+  }
+
+  private async goOn(cardId: number): Promise<void> {
+    const session = this.db.getLatestSession(cardId)!
+    if (!session.externalId) {
+      throw new BoardError('noConversation')
+    }
+
+    await this.launch(this.db.findCard(cardId)!, this.findAgent(session.agentId), GO_ON, session)
+  }
+
   getSettings(): Settings {
-    return { permissions: this.permissions.read(), servers: this.connections.describe(), orchestrator: this.getOrchestratorSettings() }
+    const listIds = this.db.getLists().map((x) => x.id)
+    return {
+      appearance: this.appearance.read(),
+      permissions: this.permissions.read(),
+      projectPermissions: this.permissions.readProjects(listIds),
+      efforts: this.efforts.read(),
+      servers: this.connections.describe(),
+      orchestrator: this.orchestrators.read(listIds)
+    }
   }
 
   // Only called when the user changes the settings.
+  setAppearance(change: Partial<AppearanceSettings>): AppearanceSettings {
+    const next = this.appearance.set(change)
+    this.publishSettings()
+    return next
+  }
+
   setPermission(name: keyof Permissions, isOpen: boolean): void {
     this.permissions.set(name, isOpen)
+    this.publishSettings()
+  }
+
+  setProjectPermission(listId: number, name: GitPermission, choice: PermissionChoice): void {
+    this.ensureListExists(listId)
+    this.permissions.setProject(listId, name, choice)
+    this.publishSettings()
+  }
+
+  setEffort(agentId: string, effort: Effort): void {
+    this.efforts.set(this.findAgent(agentId).id, effort)
     this.publishSettings()
   }
 
@@ -312,6 +467,10 @@ export class BoardService {
     this.ensureListExists(listId)
     this.orchestrators.setAgent(listId, this.findAgent(agentId).id)
     this.publishSettings()
+  }
+
+  refreshQuotas(): Promise<void> {
+    return this.runner.refreshQuotas()
   }
 
   setMaxAgents(count: number): void {
@@ -330,14 +489,36 @@ export class BoardService {
   private async launch(
     card: CardView, agent: AgentDefinition, prompt: string, previous: SessionRow | null, options: LaunchOptions = { writable: null }
   ): Promise<void> {
-    const list = this.db.getLists().find((x) => x.id === getListId(card))
+    const listId = getListId(card)
+    const list = this.db.getLists().find((x) => x.id === listId)
+    // A conversation can only be continued in the folder it started in.
+    const named = previous ? previous.folder ?? card.folder : card.folder ?? this.getListFolder(listId)
+    const folder = named === this.runner.getWorkspace(card.id) ? null : named
+    // A session without a project or a folder may look into everything, but only changes its own empty folder.
+    const canReadAll = listId === null && card.folder === null && folder === null
+    const codeFolders = canReadAll ? collectReadable(getProjects(this.options.codeFolders, this.contexts.getProjectFolders())) : []
+    const readable = canReadAll ? collectReadable([...this.contexts.getNotesFolders(), ...codeFolders]) : []
     const answers = previous ? this.db.getUnreportedDecisions(previous.id) : []
-    const notes = previous ? describeAnswers(answers) : this.contexts.read(list?.name ?? null, agent.provider)
-    const text = [notes?.text, options.context].filter(Boolean).join('\n\n')
+    const notes = previous
+      ? describeAnswers(answers)
+      : this.contexts.read(list?.name ?? null, agent.provider, options.writable === null ? folder : null)
+    const overview = !previous && canReadAll ? this.contexts.describeOverview(codeFolders) : null
+    const text = [notes?.text, overview, options.context].filter(Boolean).join('\n\n')
+    // A conversation keeps the effort an orchestrator chose for it.
+    const effort = options.effort ?? previous?.effort ?? null
     await this.runner.start(
-      this.withFolder(card), agent, prompt, previous, text ? { source: notes?.source ?? '', text } : null, this.getAccess(card, options),
-      options.orchestratorTools !== undefined || this.orchestrator.isTask(card.id))
+      { ...card, folder }, agent, prompt, previous, text ? { source: notes?.source ?? '', text } : null,
+      { ...this.getAccess(card, options, readable), granted: this.getGranted(previous, options) },
+      options.orchestratorTools !== undefined || this.orchestrator.isTask(card.id), this.efforts.resolve(agent.id, effort))
+    if (effort && !previous) {
+      this.db.setSessionEffort(this.db.getLatestSession(card.id)!.id, effort)
+    }
     this.db.markReported(answers)
+    if (!previous && card.decisions.some((x) => x.permission)) {
+      this.db.closeOldRequests(card.id, this.db.getLatestSession(card.id)!.id)
+      this.publishDecisions(card.id)
+    }
+
     // A new session means that there is something left to do.
     if (card.doneAt !== null && !previous) {
       this.db.setDone(card.id, false)
@@ -359,24 +540,31 @@ export class BoardService {
     }
   }
 
-  private withFolder(card: CardView): CardView {
-    return { ...card, folder: card.folder ?? this.getProjectFolder(getListId(card)) }
-  }
-
-  // General cards only search the web, so they get no servers. An agent that shares the project with others gets none
-  // either, because nothing limits what a server changes. The same goes for deleting files and for git.
-  private getAccess(card: CardView, { writable, canBuild = false, orchestratorTools = [] }: LaunchOptions): AgentAccess {
+  // An agent that shares the project with others gets no servers, because nothing limits what a server changes. The same
+  // goes for deleting files and for git, also for a session that may read all projects.
+  private getAccess(card: CardView, { writable, canBuild = false, orchestratorTools = [] }: LaunchOptions, readable: string[] = []): AgentAccess {
     const list = this.db.getLists().find((x) => x.id === getListId(card))
-    const servers = list && card.kind === 'code' && writable === null ? this.connections.read(list.name) : {}
+    const servers = list && writable === null ? this.connections.read(list.name) : {}
+    const allowed = this.permissions.resolve(list?.id ?? null)
+    const closed = { deleteFiles: false, commit: false, push: false }
     return {
-      servers, closedTools: this.connections.getClosedTools(servers), writable, canBuild, orchestratorTools,
-      permissions: writable === null ? this.permissions.read() : { deleteFiles: false, commit: false, push: false }
+      servers, closedTools: this.connections.getClosedTools(servers), readable, writable, canBuild, orchestratorTools,
+      permissions: writable !== null ? { ...closed, publishArtifacts: false } : readable.length > 0 ? { ...allowed, ...closed } : allowed
     }
   }
 
-  private getProjectFolder(listId: number | null): string | null {
+  // Counts for one conversation, and only while its agent has the whole project.
+  private getGranted(previous: SessionRow | null, { writable }: LaunchOptions): PermissionRequest[] {
+    return previous && writable === null
+      ? this.db.getRequests(previous.id).filter((x) => x.state === 'approved').map((x) => x.permission)
+      : []
+  }
+
+  // Where the cards of the list without a folder of their own work. It can be a code folder that can not be reached,
+  // so that nothing starts somewhere else instead.
+  private getListFolder(listId: number | null): string | null {
     const list = this.db.getLists().find((x) => x.id === listId)
-    return list ? this.contexts.describe(list.name).projectFolder : null
+    return list ? this.contexts.describe(list.name).folder : null
   }
 
   private findAgent(id: string): AgentDefinition {
@@ -436,19 +624,18 @@ function checkListName(name: string): string {
   return name.trim()
 }
 
-function checkInput(input: CardInput, projectFolder: string | null = null): CardInput {
+function checkInput(input: CardInput): CardInput {
   const title = input.title.trim()
   if (!title) {
     throw new BoardError('invalidCard')
   }
 
-  const folder = input.kind === 'code' ? resolveProject(input.folder) : null
-  const usesProjectOfList = input.folder === null && projectFolder !== null
-  if (input.kind === 'code' && folder === null && !usesProjectOfList) {
+  const folder = resolveProject(input.folder)
+  if (input.folder !== null && folder === null) {
     throw new BoardError('folderNotFound')
   }
 
-  return { title, description: input.description.trim(), kind: input.kind, folder }
+  return { title, description: input.description.trim(), folder }
 }
 
 function describeAnswers(decisions: DecisionRow[]): { source: string; text: string } | null {
@@ -458,8 +645,9 @@ function describeAnswers(decisions: DecisionRow[]): { source: string; text: stri
   }
 }
 
-function describeProposal({ text, connection }: DecisionRow): string {
-  return connection ? `connection to the MCP server ${connection.name}` : text
+function describeProposal({ text, connection, permission }: DecisionRow): string {
+  return permission ? `permission to ${describePermission(permission)}`
+    : connection ? `connection to the MCP server ${connection.name}` : text
 }
 
 function buildPrompt({ title, description }: CardView, note: string): string {

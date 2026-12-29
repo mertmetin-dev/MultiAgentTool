@@ -1,6 +1,6 @@
 {
   "maxParallel": 2,
-  "orchestrator": { "agent": "claude-sonnet", "maxAgents": 3 },
+  "orchestrator": { "agent": "claude-sonnet", "maxAgents": 3, "minQuota": 0.1 },
   "mainFolder": "~/Agents",
   "projectsFolder": "Projects",
   "codeFolders": [
@@ -18,13 +18,18 @@
       "name": "Opus 5.6",
       "provider": "claude",
       "model": "claude-opus-5-6",
-      "description": "The most capable Claude model here, for hard or large work. Uses the most of the quota."
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "defaultEffort": "medium",
+      "description": "The most capable Claude model here, for hard or large work. Uses the most of the quota.",
+      "needsReason": true
     },
     {
       "id": "claude-sonnet",
       "name": "Sonnet 5.6",
       "provider": "claude",
       "model": "claude-sonnet-5-6",
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "defaultEffort": "medium",
       "description": "Good at everyday programming. Uses less of the quota than Opus."
     },
     {
@@ -32,6 +37,8 @@
       "name": "Haiku 5.5",
       "provider": "claude",
       "model": "claude-haiku-5-5",
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "defaultEffort": "medium",
       "description": "Fast and light, for small and clear work and for searching. Uses the least of the quota."
     },
     {
@@ -39,14 +46,28 @@
       "name": "Gemini Carbon",
       "provider": "antigravity",
       "model": "gemini-4-carbon-high",
-      "description": "The most capable Gemini model here, for hard or large work."
+      "efforts": ["low", "medium", "high"],
+      "defaultEffort": "high",
+      "description": "The most capable Gemini model here, for hard or large work. Uses the most of the quota.",
+      "needsReason": true
+    },
+    {
+      "id": "gemini-neon",
+      "name": "Gemini Neon",
+      "provider": "antigravity",
+      "model": "gemini-4-neon-high",
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "defaultEffort": "high",
+      "description": "Good at everyday programming. Uses less of the quota than Carbon."
     },
     {
       "id": "gemini-helium",
       "name": "Gemini Helium",
       "provider": "antigravity",
       "model": "gemini-helium-medium",
-      "description": "Fast and light Gemini model, for small and clear work and for searching."
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "defaultEffort": "medium",
+      "description": "Fast and light Gemini model, for small and clear work and for searching. Uses the least of the quota."
     }
   ],
   "providers": {
@@ -55,13 +76,15 @@
       "folder": "Claude",
       "color": "#D0673F",
       "command": "claude",
-      "generalArgs": [
+      "readArgs": [
         "--permission-mode",
         "dontAsk",
+        "--settings",
+        "{\"permissions\":{\"blockReadsOutsideWorkingDirectories\":true}}",
         "--tools",
-        "WebSearch,WebFetch,Agent",
+        "Read,Edit,Write,Grep,Glob,Bash,Agent,WebSearch,WebFetch",
         "--allowedTools",
-        "WebSearch,WebFetch,Agent,mcp__multiagenttool__add_card,mcp__multiagenttool__propose_decision,mcp__multiagenttool__propose_connection"
+        "Edit(/**),Agent,WebSearch,WebFetch,mcp__multiagenttool__add_card,mcp__multiagenttool__propose_decision,mcp__multiagenttool__propose_connection"
       ],
       "codeArgs": [
         "--permission-mode",
@@ -71,7 +94,7 @@
         "--tools",
         "Read,Edit,Write,Bash,Agent,WebSearch,WebFetch",
         "--allowedTools",
-        "Agent,WebSearch,WebFetch,Bash(dotnet build *),Bash(dotnet test *),Bash(npm test *),Bash(npm run build *),Bash(node --test *),mcp__multiagenttool__add_card,mcp__multiagenttool__propose_decision,mcp__multiagenttool__propose_connection",
+        "Agent,WebSearch,WebFetch,Bash(dotnet build *),Bash(dotnet test *),Bash(npm test *),Bash(npm run build *),Bash(node --test *),mcp__multiagenttool__add_card,mcp__multiagenttool__propose_decision,mcp__multiagenttool__propose_connection,mcp__multiagenttool__request_permission",
         "--disallowedTools",
         "Bash(git -C *)"
       ],
@@ -79,7 +102,9 @@
         "args": ["--permission-mode", "dontAsk"],
         "builds": ["Bash(dotnet *)", "Bash(npm *)", "Bash(node *)"]
       },
+      "readNote": "Rules of this session: nobody can answer permission prompts, so everything that is not open is refused. You can create and change files only in the current folder, which is empty and yours. The folders named above you can only read and search, never change or delete anything in them. Use Read, Grep and Glob for files. With Bash you may only run git -C <folder> status, log and show for those folders, and git -C <folder> diff alone or with --cached, HEAD or --stat, one by one, without variables, redirection or command substitution.",
       "codeNote": "Rules of this session: nobody can answer permission prompts, so everything that is not open is refused. Work only inside the current folder. With Bash you may read files, run git status, git diff, git log and git show without -C, and run dotnet build, dotnet test, npm test, npm run build and node --test. Run commands one by one, without variables or command substitution.",
+      "askNote": "When the task needs a command, file or folder that is not open, do not give up and do not work around it: call request_permission. The user is asked in the app, and you are called again when it is open.",
       "codePermissions": {
         "deleteFiles": {
           "open": { "allow": [], "deny": [], "note": "You may delete files with rm, but only files you made in this session." },
@@ -92,6 +117,10 @@
         "push": {
           "open": { "allow": ["Bash(git push *)"], "deny": [], "note": "You may push with git push when the task asks for it. Never force it." },
           "blocked": { "allow": [], "deny": ["Bash(git push *)"], "note": "You can not push." }
+        },
+        "publishArtifacts": {
+          "open": { "allow": ["Artifact"], "deny": ["ArtifactComments", "ArtifactData"], "note": "You may publish and update claude.ai artifacts with the Artifact tool, only when the task asks for it." },
+          "blocked": { "allow": [], "deny": ["Artifact", "ArtifactComments", "ArtifactData"], "note": "You can not publish artifacts." }
         }
       }
     },
@@ -100,10 +129,35 @@
       "folder": "Gemini",
       "color": "#4C7DF0",
       "command": "agy",
-      "generalArgs": [
-        "--settings",
-        "{\"permissions\":{\"allow\":[\"read_url(*)\",\"mcp(multiagenttool/add_card)\",\"mcp(multiagenttool/propose_decision)\",\"mcp(multiagenttool/propose_connection)\"],\"deny\":[\"command(*)\",\"write_file(*)\",\"download_url(*)\",\"execute_url(*)\"]}}"
-      ],
+      "readRules": {
+        "allow": [
+          "read_url(*)",
+          "mcp(multiagenttool/add_card)",
+          "mcp(multiagenttool/propose_decision)",
+          "mcp(multiagenttool/propose_connection)"
+        ],
+        "deny": [
+          "command(ls)",
+          "command(cat)",
+          "command(head)",
+          "command(tail)",
+          "command(wc)",
+          "command(grep)",
+          "command(rm)",
+          "command(rmdir)",
+          "command(git add)",
+          "command(git commit)",
+          "command(git push)",
+          "command(git checkout)",
+          "command(git switch)",
+          "command(git restore)",
+          "command(git reset)",
+          "command(git clean)",
+          "command(git rm)",
+          "download_url(*)",
+          "execute_url(*)"
+        ]
+      },
       "codeArgs": [
         "--mode",
         "accept-edits",
@@ -129,7 +183,8 @@
           "command(node --test)",
           "mcp(multiagenttool/add_card)",
           "mcp(multiagenttool/propose_decision)",
-          "mcp(multiagenttool/propose_connection)"
+          "mcp(multiagenttool/propose_connection)",
+          "mcp(multiagenttool/request_permission)"
         ],
         "deny": [
           "command(git -C)",
@@ -141,7 +196,10 @@
         "args": [],
         "builds": ["command(dotnet build)", "command(dotnet test)", "command(npm test)", "command(npm run build)", "command(node --test)"]
       },
+      "readNote": "Rules of this session: you can create and change files only in the current folder, which is empty and yours. The folders named above you can only read and search, never change or delete anything in them. The only command you may run is git -C <folder> status for those folders. Any other command is refused or ends the session, so read, list and search with your file tools. Git does not start in the sandbox, so run git commands with BypassSandbox set to true.",
       "codeNote": "Rules of this session: work only inside the current folder. You may run only the commands named here: ls, cat, head, tail, wc, grep, git status, git diff, git log, git show, dotnet build, dotnet test, npm test, npm run build, node --test. Any other command ends the session, so use your file tools instead. Git does not start in the sandbox, so run git commands with BypassSandbox set to true.",
+      "askNote": "When the task needs a command, file or folder that is not open, do not give up, do not work around it and do not just try it: call request_permission first. The user is asked in the app, and you are called again when it is open.",
+      "matchesCommandStart": true,
       "codePermissions": {
         "deleteFiles": {
           "open": { "allow": ["command(rm)", "command(rmdir)"], "deny": [], "note": "You may delete files with rm, but only files you made in this session." },

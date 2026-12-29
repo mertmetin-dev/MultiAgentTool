@@ -1,4 +1,4 @@
-import type { CardKind, McpServer, Permissions, QuotaWindow, StepKind, StepState } from '../../shared/types'
+import type { Effort, McpServer, PermissionRequest, Permissions, QuotaWindow, StepKind, StepState } from '../../shared/types'
 import type { ToolAccess } from '../board/boardTools'
 import type { ProviderOptions } from './options'
 
@@ -9,6 +9,10 @@ export interface AgentAccess {
   // Tools of those servers that are not open, as far as they are known.
   closedTools: Record<string, string[]>
   permissions: Permissions
+  // What the user allowed for this conversation only. What the settings close stays closed.
+  granted?: PermissionRequest[]
+  // Folders a session without a project or folder may read, search and inspect with git, but not change.
+  readable?: string[]
   // Files and folders the agent may change, relative to its folder. Null stands for the whole project.
   writable: string[] | null
   // Only matters when the agent may not change the whole project.
@@ -19,7 +23,7 @@ export interface AgentAccess {
 
 export interface AgentRequest extends AgentAccess {
   model: string
-  kind: CardKind
+  effort?: Effort | null
   prompt: string
   // Folder the agent works in.
   folder: string
@@ -42,7 +46,7 @@ export interface AgentProvider {
   getInput(request: AgentRequest, options: ProviderOptions): string | null
   // Finds out after the run which MCP servers were reached, when the output does not say it.
   readServers?(request: AgentRequest, startedAt: number): AgentUpdate[]
-  createParser(inputTokens: number, outputTokens: number): AgentStreamParser
+  createParser(inputTokens: number, outputTokens: number, closedTools: Record<string, string[]>): AgentStreamParser
   // A separate call that runs no model, for tools that leave the quota out of the output of a run.
   quota?: { args: string[]; parse(output: string): QuotaWindow[] }
 }
@@ -70,7 +74,8 @@ export type AgentUpdate =
   | { type: 'conversation'; externalId: string }
   // Totals for the whole session.
   | { type: 'tokens'; input: number; output: number }
-  | { type: 'failed'; error: string }
+  // With "missing", the run only ended because the agent has no permission for that.
+  | { type: 'failed'; error: string; missing?: PermissionRequest }
   // All tools of an MCP server the agent reached, also those it may not use.
   | { type: 'serverTools'; server: string; tools: string[] }
   | { type: 'quota'; windows: QuotaWindow[] }
