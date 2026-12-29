@@ -8,10 +8,12 @@
     "dev": "electron-vite dev",
     "build": "npm run typecheck && electron-vite build",
     "start": "electron-vite preview",
+    "package": "npm run build && electron-packager . MultiAgentTool --out=dist --overwrite --asar --app-bundle-id=com.mertmetin.multiagenttool --app-category-type=public.app-category.developer-tools --ignore='^/(src|tests|node_modules|\\.gitignore|package-lock\\.json|.*\\.mts$|tsconfig.*)' && codesign --force --deep --sign - dist/MultiAgentTool-darwin-arm64/MultiAgentTool.app",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.node.json && tsc -p tsconfig.web.json"
   },
   "devDependencies": {
+    "@electron/packager": "^20.3.1",
     "@fontsource-variable/inter": "^6.0.1",
     "@types/node": "^24.19.5",
     "@types/react": "^19.3.4",
