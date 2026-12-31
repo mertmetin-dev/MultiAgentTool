@@ -1,6 +1,6 @@
 import type {
-  AgentInfo, BoardEvent, BoardList, BoardSnapshot, CardInput, CardView, Orchestration, ProviderQuota, SessionHistory, SessionView,
-  Settings, StepView, UpdateState
+  AgentInfo, BoardEvent, BoardList, BoardSnapshot, CardInput, CardView, Orchestration, ProviderQuota, RemoteState, SessionHistory,
+  SessionView, Settings, StepView, UpdateState
 } from '../../shared/types'
 import { describeStep } from './texts'
 
@@ -30,6 +30,7 @@ export interface BoardState {
   // Null until the board is loaded.
   settings: Settings | null
   update: UpdateState
+  remote: RemoteState
   selection: Selection | null
 }
 
@@ -43,7 +44,11 @@ export type BoardAction =
 
 export const emptyBoard: BoardState = {
   isLoaded: false, lists: [], agents: [], projects: [], listNames: [], cards: {}, order: {}, currentSteps: {}, quotas: {}, orchestrations: [], settings: null, selection: null,
-  update: { phase: 'unavailable', failure: null, output: '', source: '' }
+  update: { phase: 'unavailable', failure: null, output: '', source: '' },
+  remote: {
+    isEnabled: false, allowsBuilds: false, problem: null, networks: [], networkToConfirm: null, trustedNetworks: [], addresses: [],
+    pairingEndsAt: null, device: null, isConnected: false
+  }
 }
 
 export function boardReducer(state: BoardState, action: BoardAction): BoardState {
@@ -106,16 +111,24 @@ function applyEvent(state: BoardState, event: BoardEvent): BoardState {
     case 'update':
       return { ...state, update: event.update }
 
+    case 'remote':
+      return { ...state, remote: event.remote }
+
     case 'card': {
       const next = placeCard(state, event.card)
       return next.selection?.cardId === event.card.id
-        ? { ...next, selection: { ...next.selection, edits: toInput(event.card) } }
+        ? { ...next, selection: { ...next.selection, edits: mergeEdits(next.selection.edits, state.cards[event.card.id], event.card) } }
         : next
     }
 
     case 'decisions': {
       const card = state.cards[event.cardId]
       return card ? { ...state, cards: { ...state.cards, [card.id]: { ...card, decisions: event.decisions } } } : state
+    }
+
+    case 'attachments': {
+      const card = state.cards[event.cardId]
+      return card ? { ...state, cards: { ...state.cards, [card.id]: { ...card, attachments: event.attachments } } } : state
     }
 
     case 'cardDeleted': {
@@ -126,6 +139,16 @@ function applyEvent(state: BoardState, event: BoardEvent): BoardState {
         order: withoutCard(state.order, event.cardId),
         selection: state.selection?.cardId === event.cardId ? null : state.selection
       }
+    }
+
+    case 'sessionDeleted': {
+      const { card, sessionId } = event
+      const { [card.id]: _, ...currentSteps } = state.currentSteps
+      const next = { ...state, cards: { ...state.cards, [card.id]: card }, currentSteps }
+      const { selection } = next
+      return selection?.cardId === card.id && selection.history
+        ? { ...next, selection: { ...selection, history: selection.history.filter((x) => x.session.id !== sessionId) } }
+        : next
     }
 
     case 'session': {
@@ -163,6 +186,15 @@ function applyEvent(state: BoardState, event: BoardEvent): BoardState {
       const { type: _, ...quota } = event
       return { ...state, quotas: { ...state.quotas, [quota.provider]: quota } }
     }
+  }
+}
+
+// A change from elsewhere, such as from the phone, must not replace what the user is typing.
+function mergeEdits(edits: CardInput, before: CardView, after: CardView): CardInput {
+  return {
+    title: edits.title === before.title ? after.title : edits.title,
+    description: edits.description === before.description ? after.description : edits.description,
+    folder: edits.folder === before.folder ? after.folder : edits.folder
   }
 }
 

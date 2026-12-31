@@ -1,18 +1,20 @@
-import { Bot, Gauge, Settings,SquareKanban, SquarePen, X } from 'lucide-react'
+import { Bot, Settings, Sparkles, SquareKanban, SquarePen, X } from 'lucide-react'
 import { type ReactNode, useEffect, useState } from 'react'
 import { DEFAULT_APPEARANCE } from '../../shared/types'
 import { AgentsPage, isActive } from './AgentsPage'
 import { BoardPage, type PendingStart } from './BoardPage'
 import { CardDetails } from './CardDetails'
 import { emptySession, NewSessionPage } from './NewSessionPage'
+import { NetworkQuestion } from './RemoteSection'
 import { SettingsPage } from './SettingsPage'
-import { UsagePage } from './UsagePage'
+import { SkillsPage } from './SkillsPage'
+import { UsageBars } from './UsageBars'
 import { useBoard } from './useBoard'
 
-type Page = 'new' | 'board' | 'agents' | 'usage' | 'settings'
+type Page = 'new' | 'board' | 'agents' | 'skills' | 'settings'
 
 const PAGE_TITLES: Record<Page, string> = {
-  new: 'Yeni session', board: 'Yapılacaklar', agents: 'Ajanlar', usage: 'Kullanım', settings: 'Ayarlar'
+  new: 'Yeni session', board: 'Yapılacaklar', agents: 'Ajanlar', skills: 'Skiller', settings: 'Ayarlar'
 }
 
 export function App() {
@@ -48,10 +50,26 @@ export function App() {
     }
   }, [state.settings?.appearance])
 
+  // Dropping a file outside an attachment drop zone must not navigate the window away.
+  useEffect(() => {
+    function preventFileDrop(event: globalThis.DragEvent) {
+      if (event.dataTransfer?.types.includes('Files')) {
+        event.preventDefault()
+      }
+    }
+
+    window.addEventListener('dragover', preventFileDrop)
+    window.addEventListener('drop', preventFileDrop)
+    return () => {
+      window.removeEventListener('dragover', preventFileDrop)
+      window.removeEventListener('drop', preventFileDrop)
+    }
+  }, [])
+
   async function startSession() {
     setIsStarting(true)
     if (await actions.startNew(newSession)) {
-      setNewSession((x) => ({ ...x, prompt: '' }))
+      setNewSession((x) => ({ ...x, prompt: '', access: 'readOnly' }))
       setPage('agents')
     }
 
@@ -72,11 +90,16 @@ export function App() {
     <div className="app">
       <nav className="menu">
         <h1>MultiAgentTool</h1>
-        {renderMenuItem('new', <SquarePen size={17} />)}
-        {renderMenuItem('board', <SquareKanban size={17} />)}
-        {renderMenuItem('agents', <Bot size={17} />, active.length)}
-        {renderMenuItem('usage', <Gauge size={17} />)}
-        {renderMenuItem('settings',<Settings size={17} />)}
+        <div className="menuNav">
+          {renderMenuItem('new', <SquarePen size={17} />)}
+          {renderMenuItem('board', <SquareKanban size={17} />)}
+          {renderMenuItem('agents', <Bot size={17} />, active.length)}
+          {renderMenuItem('skills', <Sparkles size={17} />)}
+        </div>
+        <div className="menuFooter">
+          <UsageBars agents={state.agents} quotas={state.quotas} isLoaded={state.isLoaded} onRefresh={actions.refreshQuotas} />
+          {renderMenuItem('settings', <Settings size={17} />)}
+        </div>
       </nav>
 
       <div className="content">
@@ -90,6 +113,8 @@ export function App() {
             <button className="plain round" onClick={actions.clearMessage} aria-label="Mesajı kapat"><X size={15} /></button>
           </div>
         )}
+
+        {state.remote.networkToConfirm && <NetworkQuestion network={state.remote.networkToConfirm} actions={actions} />}
 
         <div className="workspace">
           {page === 'new' && (
@@ -115,19 +140,21 @@ export function App() {
           )}
           {page === 'settings' && (
             <SettingsPage
-              settings={state.settings} lists={state.lists} agents={state.agents} update={state.update} actions={actions}
+              settings={state.settings} lists={state.lists} agents={state.agents} update={state.update} remote={state.remote}
+              actions={actions}
             />
           )}
           {page === 'agents' && <AgentsPage active={active} state={state} actions={actions} />}
-          {page === 'usage' && (
-            <UsagePage agents={state.agents} quotas={state.quotas} isLoaded={state.isLoaded} onRefresh={actions.refreshQuotas} />
-          )}
+          {page === 'skills' && <SkillsPage onLoad={actions.getSkills} />}
 
           {state.selection && selected && (
             <CardDetails
               key={selected.id}
               card={selected}
               cards={state.cards}
+              lists={state.lists}
+              agents={state.agents}
+              quotas={state.quotas}
               selection={state.selection}
               orchestrations={state.orchestrations}
               projects={state.projects}

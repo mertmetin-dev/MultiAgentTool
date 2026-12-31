@@ -1,6 +1,7 @@
 import { useEffect, useReducer, useRef, useState } from 'react'
 import type {
-  AppearanceSettings, CardInput, Effort, GitPermission, ListColor, PermissionChoice, Permissions, Result, SessionInput
+  AppearanceSettings, CardInput, Effort, GitPermission, ListColor, PairingOffer, PermissionChoice, PermissionRequest, Permissions, ProviderSkills, Result,
+  SessionInput
 } from '../../shared/types'
 import { type BoardState, boardReducer, emptyBoard, toInput } from './boardState'
 import { describeError } from './texts'
@@ -9,6 +10,7 @@ export interface BoardActions {
   addList(name: string, createFolder: boolean): Promise<boolean>
   renameList(listId: number, name: string): Promise<boolean>
   setListColor(listId: number, color: ListColor | null): Promise<boolean>
+  setListHidden(listId: number, isHidden: boolean): Promise<boolean>
   moveList(listId: number, index: number): Promise<boolean>
   removeList(listId: number): Promise<boolean>
   addCard(listId: number, title: string): Promise<boolean>
@@ -17,6 +19,7 @@ export interface BoardActions {
   setArchived(cardId: number, isArchived: boolean): Promise<void>
   archiveDone(listId: number): Promise<void>
   start(cardId: number, agentId: string, note: string): Promise<boolean>
+  handoff(cardId: number, agentId: string, note: string): Promise<boolean>
   orchestrate(cardId: number, note: string): Promise<boolean>
   // Starts a session without a card on the board and opens it.
   startNew(input: SessionInput): Promise<boolean>
@@ -25,11 +28,21 @@ export interface BoardActions {
   edit(edits: Partial<CardInput>): void
   save(): Promise<boolean>
   remove(cardId: number): Promise<boolean>
+  removeSession(sessionId: number): Promise<boolean>
   reply(cardId: number, text: string): Promise<boolean>
   stop(cardId: number): Promise<boolean>
   decide(decisionId: number, isApproved: boolean): Promise<boolean>
+  allowAlways(decisionId: number): Promise<boolean>
+  removeAlways(listId: number, permission: PermissionRequest): Promise<boolean>
   // Returns null when the user picks nothing.
   pickFolder(): Promise<string | null>
+  pickAttachments(cardId: number): Promise<boolean>
+  addAttachments(cardId: number, paths: string[]): Promise<boolean>
+  removeAttachment(attachmentId: number): Promise<boolean>
+  openAttachment(attachmentId: number): Promise<void>
+  getAttachmentThumbnail(attachmentId: number): Promise<string | null>
+  getStepImage(cardId: number, imageId: string): Promise<string | null>
+  openStepImage(cardId: number, imageId: string): Promise<void>
   setAppearance(appearance: Partial<AppearanceSettings>): Promise<boolean>
   setPermission(name: keyof Permissions, isOpen: boolean): Promise<boolean>
   setProjectPermission(listId: number, name: GitPermission, choice: PermissionChoice): Promise<boolean>
@@ -38,7 +51,16 @@ export interface BoardActions {
   setOrchestrator(listId: number, agentId: string): Promise<boolean>
   setMaxAgents(count: number): Promise<boolean>
   refreshQuotas(): Promise<void>
+  getSkills(): Promise<ProviderSkills[] | null>
   installUpdate(): Promise<void>
+  setRemoteEnabled(isEnabled: boolean): Promise<boolean>
+  setRemoteBuilds(isAllowed: boolean): Promise<boolean>
+  trustNetwork(id: string): Promise<boolean>
+  distrustNetwork(id: string): Promise<boolean>
+  // Returns null when no phone can be paired now.
+  openPairing(): Promise<PairingOffer | null>
+  closePairing(): Promise<void>
+  unpair(): Promise<boolean>
   clearMessage(): void
 }
 
@@ -111,7 +133,8 @@ export function useBoard(): { state: BoardState; message: string; actions: Board
     addList: async (name, createFolder) => (await request(window.board.addList(name, createFolder))) !== null,
     renameList: async (listId, name) => (await request(window.board.renameList(listId, name))) !== null,
     setListColor: async (listId, color) => (await request(window.board.setListColor(listId, color))) !== null,
-    moveList: async (listId, index) => (await request(window.board.moveList(listId, index))) !== null,
+    setListHidden: async (listId, isHidden) => (await request(window.board.setListHidden(listId, isHidden))) !== null,
+    moveList: async (listId, index) =>(await request(window.board.moveList(listId, index))) !== null,
     removeList: async (listId) => (await request(window.board.removeList(listId))) !== null,
     addCard: async (listId, title) =>
       (await request(window.board.create(listId, title))) !== null,
@@ -139,6 +162,8 @@ export function useBoard(): { state: BoardState; message: string; actions: Board
     // The agent should get what is written in the open card, not the version saved before.
     start: async (cardId, agentId, note) =>
       (await saveIfOpen(cardId)) && (await request(window.board.start(cardId, agentId, note))) !== null,
+    handoff: async (cardId, agentId, note) =>
+      (await saveIfOpen(cardId)) && (await request(window.board.handoff(cardId, agentId, note))) !== null,
     orchestrate: async (cardId, note) => (await saveIfOpen(cardId)) && (await request(window.board.orchestrate(cardId, note))) !== null,
     startNew: async (input) => {
       const started = await request(window.board.startNew(input))
@@ -156,9 +181,12 @@ export function useBoard(): { state: BoardState; message: string; actions: Board
     },
     edit: (edits) => dispatch({ type: 'edited', edits }),
     remove: async (cardId) => (await request(window.board.remove(cardId))) !== null,
+    removeSession: async (sessionId) => (await request(window.board.removeSession(sessionId))) !== null,
     reply: async (cardId, text) => (await request(window.board.reply(cardId, text))) !== null,
     stop: async (cardId) => (await request(window.board.stop(cardId))) !== null,
     decide: async (decisionId, isApproved) => (await request(window.board.decide(decisionId, isApproved))) !== null,
+    allowAlways: async (decisionId) => (await request(window.board.allowAlways(decisionId))) !== null,
+    removeAlways: async (listId, permission) => (await request(window.board.removeAlways(listId, permission))) !== null,
     pickFolder: async () => {
       const folder = (await request(window.board.pickFolder()))?.value
       if (folder) {
@@ -166,6 +194,23 @@ export function useBoard(): { state: BoardState; message: string; actions: Board
       }
 
       return folder ?? null
+    },
+    pickAttachments: async (cardId) => (await request(window.board.pickAttachments(cardId))) !== null,
+    addAttachments: async (cardId, paths) => (await request(window.board.addAttachments(cardId, paths))) !== null,
+    removeAttachment: async (attachmentId) => (await request(window.board.removeAttachment(attachmentId))) !== null,
+    openAttachment: async (attachmentId) => {
+      await request(window.board.openAttachment(attachmentId))
+    },
+    getAttachmentThumbnail: async (attachmentId) => {
+      const result = await window.board.getAttachmentThumbnail(attachmentId)
+      return result.ok ? result.value : null
+    },
+    getStepImage: async (cardId, imageId) => {
+      const result = await window.board.getStepImage(cardId, imageId)
+      return result.ok ? result.value : null
+    },
+    openStepImage: async (cardId, imageId) => {
+      await request(window.board.openStepImage(cardId, imageId))
     },
     setAppearance: async (appearance) => (await request(window.board.setAppearance(appearance))) !== null,
     setPermission: async (name, isOpen) => (await request(window.board.setPermission(name, isOpen))) !== null,
@@ -178,12 +223,22 @@ export function useBoard(): { state: BoardState; message: string; actions: Board
     refreshQuotas: async () => {
       await request(window.board.refreshQuotas())
     },
+    getSkills: async () => (await request(window.board.getSkills()))?.value ?? null,
     // The update restarts the app, so the open card is saved first.
     installUpdate: async () => {
       if (await save()) {
         await request(window.board.installUpdate())
       }
     },
+    setRemoteEnabled: async (isEnabled) => (await request(window.board.setRemoteEnabled(isEnabled))) !== null,
+    setRemoteBuilds: async (isAllowed) => (await request(window.board.setRemoteBuilds(isAllowed))) !== null,
+    trustNetwork: async (id) => (await request(window.board.trustNetwork(id))) !== null,
+    distrustNetwork: async (id) => (await request(window.board.distrustNetwork(id))) !== null,
+    openPairing: async () => (await request(window.board.openPairing()))?.value ?? null,
+    closePairing: async () => {
+      await request(window.board.closePairing())
+    },
+    unpair: async () => (await request(window.board.unpair())) !== null,
     clearMessage: () => setMessage('')
   }
 

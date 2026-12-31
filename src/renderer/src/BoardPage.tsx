@@ -2,6 +2,7 @@ import { type Dispatch, type DragEvent, type SetStateAction, useState } from 're
 import type { AgentInfo } from '../../shared/types'
 import { AddBox } from './AddBox'
 import type { BoardState } from './boardState'
+import { HiddenLists } from './HiddenLists'
 import { List } from './List'
 import { StartPanel } from './StartPanel'
 import { describeMissingFolder, findTask } from './texts'
@@ -60,6 +61,14 @@ export function BoardPage({ state, pending, notes, onPendingChange, onNoteChange
     return [{ id: ORCHESTRATOR, name: 'Orchestrator', provider: model.name, color: model.color, unavailable }, ...state.agents]
   }
 
+  // Dragging a card closes the open one, the same way as its close button.
+  function changeDragged(next: Dragged | null) {
+    setDragged(next)
+    if (next?.type === 'card') {
+      void actions.closeCard()
+    }
+  }
+
   function onListDragOver(event: DragEvent) {
     if (dragged?.type === 'list') {
       event.preventDefault()
@@ -70,7 +79,10 @@ export function BoardPage({ state, pending, notes, onPendingChange, onNoteChange
     if (dragged?.type === 'list') {
       event.preventDefault()
       setDragged(null)
-      void actions.moveList(dragged.id, findListIndex(event))
+      // The pointer only knows the lists on the board, but the place counts the hidden ones too.
+      const others = state.lists.filter((x) => x.id !== dragged.id)
+      const next = others.filter((x) => !x.isHidden)[findListIndex(event)]
+      void actions.moveList(dragged.id, next ? others.indexOf(next) : others.length)
     }
   }
 
@@ -89,18 +101,20 @@ export function BoardPage({ state, pending, notes, onPendingChange, onNoteChange
 
   return (
     <div className="boardPage">
+      <HiddenLists state={state} actions={actions} />
       <main className="board" onDragEnter={onListDragOver} onDragOver={onListDragOver} onDrop={onListDrop}>
-        {state.lists.map((list) => (
+        {state.lists.filter((x) => !x.isHidden).map((list) => (
           <List
             key={list.id}
             list={list}
+            lists={state.lists}
             cards={(state.order[list.id] ?? []).map((id) => state.cards[id])}
             currentSteps={state.currentSteps}
             orchestrations={state.orchestrations}
             allCards={state.cards}
             selectedId={state.selection?.cardId ?? null}
             dragged={dragged}
-            onDrag={setDragged}
+            onDrag={changeDragged}
             actions={actions}
           />
         ))}

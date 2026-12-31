@@ -1,7 +1,10 @@
-import type { AgentInfo, SessionInput } from '../../shared/types'
+import type { AgentInfo, SessionAccess, SessionInput } from '../../shared/types'
 import { CodeSettings } from './CodeSettings'
+import { NEW_SESSION_ACCESS_TEXTS } from './texts'
 
-export const emptySession: SessionInput = { agentId: '', prompt: '', folder: null }
+export const emptySession: SessionInput = { agentId: '', prompt: '', folder: null, access: 'readOnly' }
+
+const ACCESS_OPTIONS: SessionAccess[] = ['readOnly', 'agentsFiles', 'agentsFull']
 
 interface NewSessionPageProps {
   input: SessionInput
@@ -15,6 +18,11 @@ interface NewSessionPageProps {
 
 export function NewSessionPage({ input, agents, projects, isStarting, onChange, onPickFolder, onStart }: NewSessionPageProps) {
   const canStart = !isStarting && input.prompt.trim() !== '' && input.agentId !== ''
+  const access = input.access ?? 'readOnly'
+
+  function handleFolderChange(change: Partial<Pick<SessionInput, 'folder'>>) {
+    onChange(change.folder ? { ...change, access: 'readOnly' } : change)
+  }
 
   return (
     <main className="newSession">
@@ -48,9 +56,29 @@ export function NewSessionPage({ input, agents, projects, isStarting, onChange, 
         ))}
       </div>
 
-      <CodeSettings folder={input.folder} projects={projects} listFolder={null} onChange={onChange} onPickFolder={onPickFolder} />
+      <CodeSettings folder={input.folder} projects={projects} listFolder={null} onChange={handleFolderChange} onPickFolder={onPickFolder} />
       {input.folder === null && (
-        <p className="muted">Klasör seçmezsen ajan boş bir klasörde çalışır. Notlarını ve projelerini okuyabilir, değiştiremez.</p>
+        <fieldset className="accessChoice">
+          <legend>{NEW_SESSION_ACCESS_TEXTS.legend}</legend>
+          {ACCESS_OPTIONS.map((option) => {
+            const text = NEW_SESSION_ACCESS_TEXTS[option]
+            return (
+              <label key={option}>
+                <input
+                  type="radio"
+                  name="sessionAccess"
+                  checked={access === option}
+                  onChange={() => onChange({ access: option })}
+                />
+                <span>
+                  <strong>{text.label}</strong>
+                  <span className="muted">{text.description}</span>
+                  {'warning' in text && <span className="accessWarning">{text.warning}</span>}
+                </span>
+              </label>
+            )
+          })}
+        </fieldset>
       )}
 
       <button className="primary" disabled={!canStart} onClick={onStart}>

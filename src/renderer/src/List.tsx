@@ -1,14 +1,16 @@
-import { Archive, ArrowLeft, BookOpen, Palette, Trash2, X } from 'lucide-react'
+import { Archive, ArrowLeft, BookOpen, EyeOff, Palette, Trash2, X } from 'lucide-react'
 import { type DragEvent, useState } from 'react'
 import { LIST_COLORS, type BoardList, type CardView, type ListColor, type Orchestration } from '../../shared/types'
 import { AddBox } from './AddBox'
 import type { Dragged } from './BoardPage'
 import { Card } from './Card'
-import { LIST_COLOR_LABELS, LIST_COLOR_TEXTS } from './texts'
+import { mapDropIndex, sortCardsByStatus } from './cardOrder'
+import { HIDDEN_LIST_TEXTS, LIST_COLOR_LABELS, LIST_COLOR_TEXTS } from './texts'
 import type { BoardActions } from './useBoard'
 
 interface ListProps {
   list: BoardList
+  lists: BoardList[]
   cards: CardView[]
   currentSteps: Record<number, string>
   orchestrations: Orchestration[]
@@ -19,7 +21,7 @@ interface ListProps {
   actions: BoardActions
 }
 
-export function List({ list, cards, currentSteps, orchestrations, allCards, selectedId, dragged, onDrag, actions }: ListProps) {
+export function List({ list, lists, cards, currentSteps, orchestrations, allCards, selectedId, dragged, onDrag, actions }: ListProps) {
   const [isDropTarget, setIsDropTarget] = useState(false)
   const [isArchiveOpen, setIsArchiveOpen] = useState(false)
   const [isColorPickerOpen, setIsColorPickerOpen] = useState(false)
@@ -27,6 +29,7 @@ export function List({ list, cards, currentSteps, orchestrations, allCards, sele
   const archived = Object.values(allCards)
     .filter((x) => x.listId === list.id && x.archivedAt !== null)
     .sort((a, b) => b.archivedAt!.localeCompare(a.archivedAt!))
+  const displayed = sortCardsByStatus(cards, orchestrations)
   const doneCount = cards.filter((x) => x.doneAt !== null).length
   const { source, folder } = list.context
   const isDragged = dragged?.type === 'list' && dragged.id === list.id
@@ -50,7 +53,10 @@ export function List({ list, cards, currentSteps, orchestrations, allCards, sele
     if (dragged?.type === 'card') {
       event.preventDefault()
       onDrag(null)
-      void actions.move(dragged.id, list.id, isArchiveOpen ? cards.length : findCardIndex(event))
+      const index = isArchiveOpen
+        ? cards.length
+        : mapDropIndex(cards, displayed, allCards[dragged.id], findCardIndex(event), orchestrations)
+      void actions.move(dragged.id, list.id, index)
     }
   }
 
@@ -84,6 +90,14 @@ export function List({ list, cards, currentSteps, orchestrations, allCards, sele
             title={LIST_COLOR_TEXTS.button}
           >
             <Palette size={14} />
+          </button>
+          <button
+            className="plain round"
+            onClick={() => void actions.setListHidden(list.id, true)}
+            aria-label={HIDDEN_LIST_TEXTS.hide}
+            title={HIDDEN_LIST_TEXTS.hide}
+          >
+            <EyeOff size={14} />
           </button>
           {cards.length + archived.length > 0
             ? <span className="count">{isArchiveOpen ? `Arşiv · ${archived.length}` : cards.length}</span>
@@ -131,17 +145,18 @@ export function List({ list, cards, currentSteps, orchestrations, allCards, sele
 
         <div className="cards">
           {isArchiveOpen && archived.length === 0 && <p className="muted emptyArchive">Arşivde kart yok.</p>}
-          {(isArchiveOpen ? archived : cards).map((card) => (
+          {(isArchiveOpen ? archived : displayed).map((card) => (
             <Card
               key={card.id}
               card={card}
               listFolder={folder}
               currentStep={currentSteps[card.id] ?? ''}
               orchestrations={orchestrations}
+              lists={lists}
               cards={allCards}
               isSelected={card.id === selectedId}
               isDragged={dragged?.type === 'card' && dragged.id === card.id}
-              onDragStart={isArchiveOpen ? undefined : (x) => startDrag(x, card.title, () => onDrag({ type: 'card', id: card.id }))}
+              onDragStart={isArchiveOpen ? undefined : (x) => startDrag(x, card.title, () => onDrag({ type: 'card', id: card.id }), true)}
               onDragEnd={() => onDrag(null)}
               onSelect={() => void actions.select(card.id)}
               onDone={(isDone) => void actions.setDone(card.id, isDone)}
@@ -206,11 +221,26 @@ function ListName({ name, onRename }: { name: string; onRename(name: string): Pr
   )
 }
 
-function startDrag(event: DragEvent, text: string, onStarted: () => void) {
+function startDrag(event: DragEvent, text: string, onStarted: () => void, compactImage = false) {
   event.dataTransfer.effectAllowed = 'move'
   event.dataTransfer.setData('text/plain', text)
+  if (compactImage) setCompactDragImage(event, text)
   // Chromium ends the drag when the page changes while it is starting.
   setTimeout(onStarted)
+}
+
+let cardDragImage: HTMLElement | null = null
+
+// The browser's drag image is a copy of the whole element, so a long card text makes it cover the drop target.
+// This fixed, small copy is used instead. It stays in the page, offscreen, and is reused for every card drag.
+function setCompactDragImage(event: DragEvent, text: string) {
+  if (!cardDragImage) {
+    cardDragImage = document.createElement('div')
+    cardDragImage.className = 'cardDragImage'
+    document.body.append(cardDragImage)
+  }
+  cardDragImage.textContent = text
+  event.dataTransfer.setDragImage(cardDragImage, 20, 14)
 }
 
 // Counts the other cards whose middle is above the pointer.

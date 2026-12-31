@@ -1,7 +1,7 @@
 import type { CardView, Orchestration } from '../../shared/types'
 import type { BoardState } from './boardState'
 import { Card } from './Card'
-import { findTask } from './texts'
+import { findTask, isOnlyDelegated } from './texts'
 import type { BoardActions } from './useBoard'
 
 interface AgentsPageProps {
@@ -32,6 +32,10 @@ export function AgentsPage({ active, state, actions }: AgentsPageProps) {
   // A task shows the agent it was given to, also before that one starts.
   function getAgent({ id, session }: CardView): { name: string; color?: string } {
     const task = findTask(state.orchestrations, id)
+    if (task && isOnlyDelegated(state.orchestrations, task)) {
+      return { name: 'Başka projeye devredildi' }
+    }
+
     const agent = state.agents.find((x) => x.id === (task ? task.agentId : session?.agentId))
     return agent ?? { name: task || !session ? 'Ajan seçilmedi' : session.agentName }
   }
@@ -50,6 +54,7 @@ export function AgentsPage({ active, state, actions }: AgentsPageProps) {
               listFolder={state.lists.find((x) => x.id === getListId(card))?.context.folder ?? null}
               currentStep={state.currentSteps[card.id] ?? ''}
               orchestrations={state.orchestrations}
+              lists={state.lists}
               cards={state.cards}
               isSelected={card.id === state.selection?.cardId}
               onSelect={() => void actions.select(card.id)}

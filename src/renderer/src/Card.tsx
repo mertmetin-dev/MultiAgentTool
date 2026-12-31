@@ -1,7 +1,10 @@
-import { Archive, ArchiveRestore, Circle, CircleCheck, Folder } from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowUpRight, Circle, CircleCheck, CornerDownRight, Folder, Paperclip } from 'lucide-react'
 import { type DragEvent, type ReactNode, useEffect, useState } from 'react'
-import type { CardView, Orchestration, SessionView } from '../../shared/types'
-import { findTask, folderName, formatDetails, formatTime, getStatus } from './texts'
+import type { BoardList, CardView, Orchestration, SessionView } from '../../shared/types'
+import {
+  describeAttachments, describeDelegatedFrom, describeDelegatedTo, findDelegationsFrom, findTask, folderName, formatDetails,
+  formatTime, getStatus
+} from './texts'
 
 interface CardProps {
   card: CardView
@@ -9,6 +12,7 @@ interface CardProps {
   listFolder: string | null
   currentStep: string
   orchestrations: Orchestration[]
+  lists: BoardList[]
   // Titles of the cards this one can wait for.
   cards: Record<number, CardView>
   isSelected: boolean
@@ -23,7 +27,7 @@ interface CardProps {
 }
 
 export function Card({
-  card, listFolder, currentStep, orchestrations, cards, isSelected, isDragged, onDragStart, onDragEnd, onSelect,
+  card, listFolder, currentStep, orchestrations, lists, cards, isSelected, isDragged, onDragStart, onDragEnd, onSelect,
   onDone, onArchive
 }: CardProps) {
   const { session } = card
@@ -34,7 +38,12 @@ export function Card({
   const isArchived = card.archivedAt !== null
   // An agent or an orchestrator has the card.
   const isBusy = isRunning || status?.look === 'queued'
-  const waitsFor = (findTask(orchestrations, card.id)?.waitsFor ?? []).map((x) => cards[x]?.title).filter(Boolean)
+  const task = findTask(orchestrations, card.id)
+  const waitsFor = (task?.waitsFor ?? []).map((x) => cards[x]?.title).filter(Boolean)
+  const ownOrchestration = orchestrations.find((x) => x.cardId === card.id)
+  const delegatedFrom = task?.delegatedFrom
+  const delegatedTo = ownOrchestration ? ownOrchestration.delegations : findDelegationsFrom(orchestrations, card.id)
+  const listName = (listId: number) => lists.find((x) => x.id === listId)?.name ?? `#${listId}`
 
   return (
     <article
@@ -61,7 +70,28 @@ export function Card({
         )}
       </div>
       {card.archivedAt && <p className="muted">{`Arşivlendi: ${formatTime(card.archivedAt)}`}</p>}
-      {folder && <p className="muted folder"><Folder size={14} />{folderName(folder)}</p>}
+      {(folder || card.attachments.length > 0) && (
+        <div className="cardMeta">
+          {folder && <p className="muted folder"><Folder size={14} />{folderName(folder)}</p>}
+          {card.attachments.length > 0 && (
+            <span className="muted attachmentCount" title={describeAttachments(card.attachments.length)}>
+              <Paperclip size={13} />{card.attachments.length}
+            </span>
+          )}
+        </div>
+      )}
+      {delegatedFrom && (
+        <p className="muted delegationLink">
+          <CornerDownRight size={13} />
+          {describeDelegatedFrom(listName(delegatedFrom.listId), cards[delegatedFrom.cardId]?.title ?? `#${delegatedFrom.cardId}`)}
+        </p>
+      )}
+      {delegatedTo.map((x) => (
+        <p key={x.cardId} className="muted delegationLink">
+          <ArrowUpRight size={13} />
+          {describeDelegatedTo(listName(x.listId), cards[x.cardId]?.title ?? `#${x.cardId}`, x.state)}
+        </p>
+      ))}
       {status && (
         <>
           {isRunning && currentStep && <p className="muted ellipsis">{currentStep}</p>}

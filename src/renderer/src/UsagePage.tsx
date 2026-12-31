@@ -1,45 +1,29 @@
-import { useEffect, useState } from 'react'
-import type { AgentInfo, ProviderQuota, QuotaWindow } from '../../shared/types'
-import { describeReset, formatTime, quotaName, sortWindows } from './texts'
+import { RefreshCw } from 'lucide-react'
+import type { ProviderQuota, QuotaWindow } from '../../shared/types'
+import { describeReset, formatTime, quotaGroupName, quotaName, sortWindows } from './texts'
 
-const HIGH_QUOTA = 80
+export const HIGH_QUOTA = 80
 
 interface Props {
-  agents: AgentInfo[]
+  providers: [string, string][]
   quotas: Record<string, ProviderQuota>
-  isLoaded: boolean
-  onRefresh(): Promise<void>
+  isReading: boolean
+  now: number
+  onRefresh(): void
 }
 
-export function UsagePage({ agents, quotas, isLoaded, onRefresh }: Props) {
-  const [isReading, setIsReading] = useState(true)
-  const [now, setNow] = useState(Date.now)
-  const providers = [...new Map(agents.map((x) => [x.provider, x.color]))]
-
-  // Events that arrive before the board is loaded are dropped.
-  useEffect(() => {
-    if (isLoaded) {
-      setIsReading(true)
-      void onRefresh().finally(() => setIsReading(false))
-    }
-  }, [isLoaded])
-
-  // Only keeps the time left up to date. Nothing is read.
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 30_000)
-    return () => clearInterval(timer)
-  }, [])
-
+export function UsageDetails({ providers, quotas, isReading, now, onRefresh }: Props) {
   function renderWindow(provider: string, window: QuotaWindow) {
     const used = Math.round(window.utilization * 100)
     const name = quotaName(window.name)
+    const label = window.group ? `${quotaGroupName(window.group)} ${name}` : `${provider} ${name}`
     return (
-      <div key={window.name} className="quota">
+      <div key={`${window.group ?? ''}:${window.name}`} className="quota">
         <div className="quotaTitle">
           <strong>{name}</strong>
           <span>%{used} kullanıldı · %{100 - used} kaldı</span>
         </div>
-        <progress className={used >= HIGH_QUOTA ? 'high' : ''} value={used} max={100} aria-label={`${provider} ${name}`} />
+        <progress className={used >= HIGH_QUOTA ? 'high' : ''} value={used} max={100} aria-label={label} />
         <span className="muted">Sıfırlanma: {window.resets ? describeReset(window.resets, now) : 'bilinmiyor'}</span>
         {window.readAt && <span className="muted">Okunma: {formatTime(window.readAt)}</span>}
       </div>
@@ -47,10 +31,26 @@ export function UsagePage({ agents, quotas, isLoaded, onRefresh }: Props) {
   }
 
   return (
-    <div className="usage">
+    <div className="usageDetails">
+      <div className="usageDetailsHeader">
+        <strong>Kullanım</strong>
+        <button
+          type="button"
+          className="plain round usageRefresh"
+          onClick={onRefresh}
+          disabled={isReading}
+          aria-label="Kullanımı yenile"
+          title="Yenile"
+        >
+          <RefreshCw size={14} className={isReading ? 'spin' : undefined} />
+        </button>
+      </div>
+
       {providers.map(([provider, color]) => {
         const quota = quotas[provider]
-        const windows = sortWindows(quota?.windows ?? [])
+        const allWindows = quota?.windows ?? []
+        const defaultWindows = sortWindows(allWindows.filter((x) => !x.group))
+        const groups = [...new Set(allWindows.map((x) => x.group).filter((x): x is string => Boolean(x)))]
         return (
           <section key={provider}>
             <h3>
@@ -60,10 +60,16 @@ export function UsagePage({ agents, quotas, isLoaded, onRefresh }: Props) {
             {isReading && <span className="muted">Okunuyor…</span>}
             {!isReading && (quota?.isFailed ?? true) && (
               <p className="error">
-                {windows.length > 0 ? 'Son okuma başarısız, aşağıdaki değerler eski.' : 'Kullanım bilgisi okunamadı.'}
+                {allWindows.length > 0 ? 'Son okuma başarısız, aşağıdaki değerler eski.' : 'Kullanım bilgisi okunamadı.'}
               </p>
             )}
-            {windows.map((x) => renderWindow(provider, x))}
+            {defaultWindows.map((x) => renderWindow(provider, x))}
+            {groups.map((group) => (
+              <div key={group} className="quotaGroup">
+                <h4>{quotaGroupName(group)}</h4>
+                {sortWindows(allWindows.filter((x) => x.group === group)).map((x) => renderWindow(provider, x))}
+              </div>
+            ))}
           </section>
         )
       })}

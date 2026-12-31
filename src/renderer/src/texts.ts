@@ -1,6 +1,6 @@
 import type {
-  AccentColor, BoardErrorCode, CardView, ListColor, McpServer, Orchestration, QuotaWindow, Result, SessionView, StepView, TaskView, ThemeMode,
-  UpdateFailure, UpdatePhase
+  AccentColor, BoardErrorCode, CardView, DelegatedTaskView, DelegationState, ListColor, McpServer, Orchestration, PairedDevice, QuotaWindow,
+  RemoteProblem, Result, SessionView, SkillInfo, StepView, TaskView, ThemeMode, UpdateFailure, UpdatePhase
 } from '../../shared/types'
 
 export const THEME_LABELS: Record<ThemeMode, string> = {
@@ -33,6 +33,16 @@ export const LIST_COLOR_TEXTS = {
   none: 'Renksiz'
 }
 
+export const HIDDEN_LIST_TEXTS = {
+  hide: 'Listeyi gizle',
+  show: 'Listeyi göster',
+  title: 'Gizli listeler'
+}
+
+export function describeWaitingCards(count: number): string {
+  return `${count} cevap bekliyor`
+}
+
 export const APPEARANCE_TEXTS = {
   title: 'Görünüm',
   description: 'Uygulamanın temasını ve vurgu rengini belirler. Değişiklik hemen uygulanır.',
@@ -42,6 +52,34 @@ export const APPEARANCE_TEXTS = {
   accentDescription: 'Seçili menü, düğme ve odak vurgularında kullanılır.',
   reset: 'Varsayılana dön'
 }
+
+export const SAVED_PERMISSION_TEXTS = {
+  title: 'Kalıcı izinler',
+  empty: 'Henüz kayıtlı izin yok.',
+  emptySummary: 'Kayıtlı yok',
+  prefix: 'önek',
+  prefixHint: 'Bu kural, komutun sonuna başka seçenekler eklenmiş hallerini de kapsar.',
+  details: 'Detay',
+  hideDetails: 'Gizle',
+  remove: 'Kaldır'
+}
+
+export const NEW_SESSION_ACCESS_TEXTS = {
+  legend: 'Klasör seçilmediğinde oturum yetkisi',
+  readOnly: {
+    label: 'Salt okunur (varsayılan)',
+    description: 'Boş bir klasörde çalışır. Notlarını ve projelerini okuyabilir, değiştiremez.'
+  },
+  agentsFiles: {
+    label: 'Agents klasöründe yalnızca dosyalar',
+    description: 'Agents klasöründe dosya oluşturabilir, değiştirebilir ve silebilir. Komutlar kısıtlı kalır.'
+  },
+  agentsFull: {
+    label: 'Agents klasöründe dosyalar ve tüm komutlar',
+    description: 'Agents klasöründe çalışır; silme, commit ve push dahil her komut izinsiz çalışır.',
+    warning: "Komutlar Mac'teki her dosyaya erişebilir ve geri alınamayabilir."
+  }
+} as const
 
 const ERRORS: Record<BoardErrorCode, string> = {
   invalidCard: 'Başlık ya da mesaj boş olamaz.',
@@ -58,6 +96,7 @@ const ERRORS: Record<BoardErrorCode, string> = {
   cardRunning: 'Ajan bu kartta çalışıyor. Önce durdur ya da bitmesini bekle.',
   cardNotRunning: 'Bu kartta çalışan bir ajan yok.',
   cardWithOrchestrator: "Bu kart orchestrator'de. Önce kartı açıp geri al.",
+  sessionWithOrchestrator: "Bu kartın orchestrator işi sürüyor. Son oturum, iş kapanınca silinebilir.",
   cardArchived: 'Kart arşivde. Önce arşivden çıkar.',
   noProjectFolder: "Orchestrator için listenin adında bir proje klasörü olmalı.",
   projectFolderMissing: 'Kod klasörüne ulaşılamıyor. Harici disk bağlı mı?',
@@ -69,7 +108,116 @@ const ERRORS: Record<BoardErrorCode, string> = {
   updateSourceMissing: 'Uygulamanın kaynak klasörü bulunamadı. Harici disk bağlı mı, klasör taşındı mı?',
   updateFromBuild: "Uygulama kaynak klasörünün dist çıktısından çalışıyor. Uygulamalar klasöründeki kopyayı aç.",
   updateWhileBusy: "Çalışan ya da bekleyen ajanlar var. Bitmelerini bekle ya da durdur (orchestrator dahil), sonra güncelle.",
-  updating: 'Güncelleme sürüyor.'
+  updating: 'Güncelleme sürüyor.',
+  remoteOff: 'Telefon bağlantısı kapalı. Önce aç.',
+  remotePaired: 'Zaten eşleşmiş bir telefon var. Önce eşleşmeyi kaldır.',
+  noTrustedNetwork: "Bilgisayar güvenilen bir ağda değil. Telefonla aynı Wi-Fi'a bağla ve o ağa güven.",
+  networkGone: 'Bilgisayar artık bu ağa bağlı değil.',
+  attachmentTooLarge: 'Dosya çok büyük (en fazla 25 MB).',
+  attachmentTypeNotAllowed: 'Bu dosya türü desteklenmiyor. Görsel (PNG, JPEG, WebP, GIF) ya da belge (PDF, DOC, DOCX, TXT, MD, RTF) ekleyebilirsin.',
+  attachmentNotFound: 'Dosya bulunamadı.',
+  attachmentFailed: 'Dosya işlenemedi.',
+  approvalClosed: 'Bu istek artık cevap beklemiyor.'
+}
+
+export const ATTACHMENT_TEXTS = {
+  title: 'Ekler',
+  add: 'Dosya ekle',
+  dropHint: 'Dosya eklemek için buraya sürükleyip bırakabilirsin',
+  dropActive: 'Eklemek için dosyaları bırak',
+  open: 'Dosyayı aç',
+  remove: 'Eki kaldır'
+}
+
+export const DETAILS_RESIZE_TEXTS = {
+  handle: 'Panel genişliğini ayarla'
+}
+
+export const HANDOFF_TEXTS = {
+  button: 'Başka ajana devret',
+  stopAndButton: 'Durdur ve devret',
+  title: 'Başka ajana devret',
+  stopTitle: 'Çalışan ajanı durdur ve devret',
+  hint: 'Önceki oturumun özeti ve mevcut çalışma klasörü yeni ajana aktarılır.',
+  orchestratorHint: 'Projenin orchestrator modeli seçtiğin modele geçer. Önceki oturumun özeti aktarılır ve çalışan alt ajanlar korunur.',
+  notePlaceholder: 'Devir notu (isteğe bağlı)',
+  noteLabel: 'Devir notu',
+  submit: 'Devret',
+  stopSubmit: 'Durdur ve devret',
+  cancel: 'Vazgeç',
+  quotaLeft: (percent: number) => `%${percent} kaldı`
+}
+
+export function describeAttachments(count: number): string {
+  return `${count} ek`
+}
+
+export function formatFileSize(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`
+  }
+
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toLocaleString('tr-TR', { maximumFractionDigits: 1 })} KB`
+  }
+
+  return `${(bytes / (1024 * 1024)).toLocaleString('tr-TR', { maximumFractionDigits: 1 })} MB`
+}
+
+export const REMOTE_TEXTS = {
+  title: 'Android uygulaması',
+  description: 'Eşleştirdiğin tek bir telefon, aynı yerel ağdayken panoyu görüp kart ekleyebilir ve ajan başlatabilir. '
+    + 'İzinler, onaylar ve ayarlar yalnızca bu bilgisayardan değişir.',
+  enabledTitle: 'Telefon bağlantısı',
+  enabledDescription: 'Kapalıyken hiçbir cihaz bağlanamaz. Eşleşme korunur.',
+  buildsTitle: 'Telefondan derleme ve test',
+  buildsDescription: 'Kapalıyken telefondan mesaj alan ajanlar derleme ve test çalıştıramaz. '
+    + 'Açıkken telefon, proje dosyaları üzerinden bu bilgisayarda kod çalıştırabilir.',
+  addresses: 'Bu bilgisayarın adresi',
+  networksTitle: 'Ağlar',
+  networksDescription: "Telefon bağlantısı yalnızca güvendiğin ağlarda açılır. Bir ağ, router'ının MAC adresiyle tanınır.",
+  noNetwork: "Şu an tanınan bir ağ yok, bu yüzden bağlantı kapalı. Router'ın MAC adresi okunabildiğinde kendiliğinden yeniden denenir.",
+  currentNetwork: 'Şu anki ağ',
+  trusted: 'Güveniliyor',
+  notTrusted: 'Güvenilmiyor',
+  trust: 'Bu ağa güven',
+  decline: 'Güvenme',
+  forget: 'Güveni kaldır',
+  confirmTitle: 'Bu ağa güvenilsin mi?',
+  confirmDescription: 'Güvenirsen telefon bağlantısı bu ağda açılır. Kafe, otel ya da havaalanı gibi herkese açık ağlara güvenme.',
+  pair: 'Telefon eşleştir',
+  newCode: 'Yeni kod',
+  cancel: 'Vazgeç',
+  scan: 'Kodu telefondaki uygulamayla okut. Kod tek kullanımlık, kimseyle paylaşma.',
+  qrLabel: 'Eşleştirme QR kodu',
+  device: 'Eşleşmiş cihaz',
+  connected: 'Bağlı',
+  disconnected: 'Bağlı değil',
+  unpair: 'Eşleşmeyi kaldır'
+}
+
+export function describeNetwork({ id, router }: { id: string; router: string }): string {
+  return `Router ${router} · MAC ${id}`
+}
+
+export const REMOTE_PROBLEM_TEXTS: Record<RemoteProblem, string> = {
+  portInUse: 'Bağlantı noktasını başka bir program kullanıyor. O programı kapat, sonra bağlantıyı kapatıp aç.',
+  failed: 'Telefon bağlantısı açılamadı. Kapatıp yeniden aç.'
+}
+
+export const DEVICE_LABELS: Record<keyof PairedDevice, string> = {
+  name: 'Cihaz adı',
+  brand: 'Marka',
+  model: 'Model',
+  androidVersion: 'Android sürümü',
+  appVersion: 'Uygulama sürümü',
+  pairedAt: 'Eşleşme tarihi',
+  lastConnectedAt: 'Son bağlantı',
+  address: 'IP adresi'
+}
+
+export function describeTimeLeft(seconds: number): string {
+  return `${seconds} sn geçerli`
 }
 
 export const UPDATE_TEXTS = {
@@ -95,6 +243,8 @@ export const UPDATE_FAILURE_TEXTS: Record<UpdateFailure, string> = {
 }
 
 const QUOTA_NAMES: Record<string, string> = { five_hour: '5 saatlik', seven_day: 'Haftalık' }
+const QUOTA_SHORT_NAMES: Record<string, string> = { five_hour: '5 sa', seven_day: '7 gün' }
+const QUOTA_GROUPS: Record<string, string> = { claude: 'Claude 5.5 (Gemini)' }
 
 export function describeError(result: Extract<Result<unknown>, { ok: false }>): string {
   return result.code ? ERRORS[result.code] : `Beklenmeyen hata: ${result.message}`
@@ -106,6 +256,14 @@ export function describeMissingFolder(folder: string): string {
 
 export function quotaName(window: string): string {
   return QUOTA_NAMES[window] ?? window
+}
+
+export function quotaShortName(window: string): string {
+  return QUOTA_SHORT_NAMES[window] ?? window
+}
+
+export function quotaGroupName(group: string): string {
+  return QUOTA_GROUPS[group] ?? group
 }
 
 // The shortest window first, then the ones without a known name.
@@ -163,11 +321,28 @@ export function getStatus({ id, session, decisions }: CardView, orchestrations: 
   }
 
   if (own) {
-    return own.tasks.some((x) => x.state === 'running') ? { label: 'Alt ajanlar çalışıyor', look: 'running', isRunning: false } : waiting
+    if (own.tasks.some((x) => x.state === 'running')) {
+      return { label: 'Alt ajanlar çalışıyor', look: 'running', isRunning: false }
+    }
+
+    if (own.delegations.some((x) => x.state === 'running')) {
+      return { label: 'Başka projeyi bekliyor', look: 'running', isRunning: false }
+    }
+
+    if (session?.state === 'failed') {
+      return { label: describeStatus(session), look: session.state, isRunning: false }
+    }
+
+    return waiting
+  }
+
+  const isDelegated = task !== undefined && isOnlyDelegated(orchestrations, task)
+  if (isDelegated && task.state === 'done') {
+    return { label: 'Devredilen iş bitti', look: 'finished', isRunning: false }
   }
 
   if (task?.state === 'new' || task?.state === 'waiting') {
-    return { label: task.state === 'new' ? "Orchestrator'de" : 'Sırada', look: 'queued', isRunning: false }
+    return { label: isDelegated ? 'Devredildi' : task.state === 'new' ? "Orchestrator'de" : 'Sırada', look: 'queued', isRunning: false }
   }
 
   return decisions.length > 0 ? waiting : session && { label: describeStatus(session), look: session.state, isRunning: false }
@@ -175,6 +350,31 @@ export function getStatus({ id, session, decisions }: CardView, orchestrations: 
 
 export function findTask(orchestrations: Orchestration[], cardId: number): TaskView | undefined {
   return orchestrations.flatMap((x) => x.tasks).find((x) => x.cardId === cardId)
+}
+
+// No agent of its own project got the task, only another project works on it.
+export function isOnlyDelegated(orchestrations: Orchestration[], { cardId, agentId }: TaskView): boolean {
+  return agentId === null && findDelegationsFrom(orchestrations, cardId).length > 0
+}
+
+export function findDelegationsFrom(orchestrations: Orchestration[], cardId: number): DelegatedTaskView[] {
+  return orchestrations.flatMap((x) => x.delegations).filter((x) => x.fromCardId === cardId)
+}
+
+const DELEGATION_STATES: Record<DelegationState, string> = {
+  running: 'Çalışıyor',
+  waiting: 'Cevap bekliyor',
+  done: 'Bitti',
+  failed: 'Hata',
+  stopped: 'Durduruldu'
+}
+
+export function describeDelegatedFrom(projectName: string, cardTitle: string): string {
+  return `Şuradan geldi: ${projectName} · ${cardTitle}`
+}
+
+export function describeDelegatedTo(projectName: string, cardTitle: string, state: DelegationState): string {
+  return `Şuraya verildi: ${projectName} · ${cardTitle} (${DELEGATION_STATES[state]})`
 }
 
 // One line that says what the agent is doing.
@@ -209,6 +409,10 @@ export function describeStep({ kind, title, body }: StepView): string {
         return `Görev veriyor · #${body.match(/^task: (.*)/m)?.[1] ?? ''} · ${body.match(/^agent: (.*)/m)?.[1] ?? ''}`
       }
 
+      if (title.endsWith('delegate_task')) {
+        return `Başka projeye görev veriyor · ${body.match(/^project: (.*)/m)?.[1] ?? ''} · ${body.match(/^title: (.*)/m)?.[1] ?? firstLine}`
+      }
+
       return firstLine ? `${title} · ${firstLine}` : title
     default:
       return firstLine
@@ -236,7 +440,12 @@ const NEWS: [RegExp, string][] = [
   [/^Task #(\d+) has ended \(waits for a permission/, 'İzin bekliyor'],
   [/^Task #(\d+) (?:was not started|could not start)/, 'Başlatılamadı'],
   [/^The user took task #(\d+) back\.$/, 'Geri alındı'],
-  [/^The user did not allow what the agent of task #(\d+) asked for\.$/, 'İzin verilmedi']
+  [/^The user did not allow what the agent of task #(\d+) asked for\.$/, 'İzin verilmedi'],
+  [/^Delegated task #(\d+) in ".*" has finished/, 'Delege görev bitti'],
+  [/^Delegated task #(\d+) in ".*" failed/, 'Delege görev hata'],
+  [/^Delegated task #(\d+) in ".*" is waiting for the user/, 'Delege görev cevap bekliyor'],
+  [/^Delegated task #(\d+) in ".*" was /, 'Delege görev durduruldu'],
+  [/^Delegated task #(\d+) was cancelled/, 'Delege görev iptal edildi']
 ]
 
 // One line for a message to an orchestrator. What the user wrote is shown with its first line.
@@ -297,4 +506,15 @@ export function formatTime(time: string): string {
 
 export function folderName(folder: string | null): string {
   return folder?.split(/[\\/]/).filter(Boolean).at(-1) ?? ''
+}
+
+export function describeSkillSource({ scope, source }: Pick<SkillInfo, 'scope' | 'source'>): string {
+  switch (scope) {
+    case 'global':
+      return 'Genel'
+    case 'notes':
+      return source ? `Notlar · ${source}` : 'Notlar'
+    case 'project':
+      return source ? `Proje · ${source}` : 'Proje'
+  }
 }
