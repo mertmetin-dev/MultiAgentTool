@@ -1,7 +1,8 @@
+import { existsSync } from 'node:fs'
 import {
-  type AppearanceSettings, type BoardEvent, type BoardList, type CardInput, type CardView, type Effort, type GitPermission,
-  LIST_COLORS, type ListColor, type McpServer, type OrchestratorSettings, type PermissionChoice, type PermissionRequest,
-  type Permissions, type SessionHistory, type SessionInput, type Settings
+  type AgentsAccess, type AppearanceSettings, type AttachmentView, type BoardEvent, type BoardList, type CardInput, type CardView,
+  type Effort, type GitPermission, LIST_COLORS, type ListColor, type McpServer, type OrchestratorSettings, type PermissionChoice,
+  type PermissionRequest, type Permissions, type ProviderSkills, type SessionHistory, type SessionInput, type Settings
 } from '../../shared/types'
 import type { AgentDefinition, AgentOptions } from '../agents/options'
 import type { AgentAccess } from '../agents/provider'
@@ -9,16 +10,21 @@ import { describePermission } from '../agents/rules'
 import type { AgentRunner } from './agentRunner'
 import type { AppearanceStore } from './appearanceStore'
 import { collectReadable, getProjects, resolveProject } from './appFolders'
+import type { AttachmentStore } from './attachments'
 import { BoardError } from './boardError'
 import type { ConnectionAnswer } from './boardTools'
 import { type Connections, isSame } from './connections'
-import type { Database, DecisionRow, SessionRow } from './database'
+import { type Database, type DecisionRow, type SessionRow, toAttachmentView, toSessionView } from './database'
+import { isNoteDecision, isPermissionDecision, type RemoteApproval } from './decisions'
 import type { EffortStore } from './effortStore'
-import { findRequestProblem, isSameRequest } from './permissionRequests'
+import { buildHandoffContext, carryOverPermissions } from './handoff'
+import { canAllowAlwaysRemotely, findRequestProblem, isBuildCommand, isSameRequest, isStillAllowed } from './permissionRequests'
 import type { PermissionStore } from './permissions'
 import { type LaunchOptions, Orchestrator } from './orchestrator'
 import type { OrchestratorStore } from './orchestratorStore'
 import type { ProjectContexts } from './projectContexts'
+import { readSkills } from './skills'
+import { extractStepImages, type ResolvedStepImage, toStepImageViews } from './stepImages'
 
 const MAX_TITLE_LENGTH = 80
 // The agent gets the answers of the user before this.
@@ -26,6 +32,9 @@ const GO_ON = 'Go on with the task.'
 
 export class BoardService {
   readonly orchestrator: Orchestrator
+
+  // The saved permissions the latest agent of a card was started with.
+  private readonly startedWith = new Map<number, PermissionRequest[]>()
 
   constructor(
     private readonly db: Database,
@@ -37,14 +46,20 @@ export class BoardService {
     private readonly orchestrators: OrchestratorStore,
     private readonly efforts: EffortStore,
     private readonly appearance: AppearanceStore,
-    private readonly publish: (event: BoardEvent) => void
+    private readonly attachments: AttachmentStore,
+    private readonly publish: (event: BoardEvent) => void,
+    // Whether agents may build and test for a message from the phone. Set on the computer only.
+    private readonly mayRemoteBuild: () => boolean = () => false
   ) {
     db.closeInterrupted()
     this.orchestrator = new Orchestrator(db, runner, options, {
       launch: (...values) => this.launch(...values),
       describeTask: buildPrompt,
       getFolder: (card) => resolveProject(card.folder ?? this.getListFolder(getListId(card))),
+      getListFolder: (listId) => resolveProject(this.getListFolder(listId)),
+      createCard: (listId, input) => this.create(listId, input),
       getSettings: () => this.getOrchestratorSettings(),
+      getAlways: (listId) => this.getAlways(listId),
       getEfforts: (agentId) => this.efforts.getOpen(agentId)
     }, publish)
 
@@ -79,6 +94,10 @@ export class BoardService {
     ])
   }
 
+  getSkills(): ProviderSkills[] {
+    return readSkills(this.options, this.getProjects(), (provider) => this.contexts.getSkillNoteFolders(provider))
+  }
+
   addList(name: string, createFolder = false): void {
     const listName = checkListName(name)
     // First, so there is no list without the folder the user asked for.
@@ -106,6 +125,13 @@ export class BoardService {
     this.ensureListExists(id)
     const valid = color && LIST_COLORS.includes(color) ? color : null
     this.db.setListColor(id, valid)
+    this.publishLists()
+  }
+
+  // A hidden list only leaves the board. Agents and orchestrators use it as before.
+  setListHidden(id: number, isHidden: boolean): void {
+    this.ensureListExists(id)
+    this.db.setListHidden(id, isHidden)
     this.publishLists()
   }
 
@@ -137,7 +163,34 @@ export class BoardService {
   }
 
   getSessions(cardId: number): SessionHistory[] {
-    return this.db.getHistory(cardId)
+    return this.db.getHistoryWithFolders(cardId).map(({ session, steps }) => ({
+      session: toSessionView(session),
+      steps: steps.map((step) => {
+        if (step.kind !== 'text') {
+          return step
+        }
+
+        const images = toStepImageViews(extractStepImages(step.body, session.folder))
+        return images.length > 0 ? { ...step, images } : step
+      })
+    }))
+  }
+
+  getStepImageFile(cardId: number, imageId: string): ResolvedStepImage | null {
+    for (const { session, steps } of this.db.getHistoryWithFolders(cardId)) {
+      for (const step of steps) {
+        if (step.kind !== 'text') {
+          continue
+        }
+
+        const found = extractStepImages(step.body, session.folder).find((x) => x.id === imageId)
+        if (found) {
+          return found
+        }
+      }
+    }
+
+    return null
   }
 
   create(listId: number, input: Pick<CardInput, 'title' | 'description'> & Partial<CardInput>): CardView {
@@ -155,17 +208,128 @@ export class BoardService {
     }
   }
 
+  // Like update, but the folder stays as it is, also one that can not be reached now. Null keeps a text.
+  editText(id: number, title: string | null, description: string | null): void {
+    const card = this.db.findCard(id)
+    if (!card) {
+      return
+    }
+
+    ensureOnBoard(card)
+    this.ensureIdle(id)
+    // A card without a list has no description to edit.
+    if (description !== null && card.listId === null) {
+      throw new BoardError('invalidCard')
+    }
+
+    this.db.updateCard(id, {
+      title: checkTitle(title ?? card.title),
+      description: description === null ? card.description : description.trim(),
+      folder: card.folder
+    })
+    this.publishCard(id)
+  }
+
   remove(id: number): void {
     this.ensureIdle(id)
     this.orchestrator.release(id)
     this.db.removeCard(id)
+    this.attachments.removeCardFolder(id)
     this.publish({ type: 'cardDeleted', cardId: id })
+  }
+
+  // Only called when the user deletes a session. Saved permissions of the list stay.
+  removeSession(sessionId: number): void {
+    const session = this.db.findSession(sessionId)
+    if (!session) {
+      return
+    }
+
+    const { cardId } = session
+    if (session.state === 'running') {
+      throw new BoardError('cardRunning')
+    }
+
+    // An orchestrator goes on with the latest session, and would take an older one for it.
+    const isLatest = this.db.getLatestSession(cardId)!.id === sessionId
+    if (isLatest && (this.orchestrator.holds(cardId) || this.orchestrator.isTask(cardId))) {
+      throw new BoardError('sessionWithOrchestrator')
+    }
+
+    this.db.removeSession(sessionId)
+    const card = this.db.findCard(cardId)!
+    // Without a session, a card that is in no list could not be found anywhere.
+    if (card.listId === null && card.orchestrates === null && !card.session) {
+      this.remove(cardId)
+      return
+    }
+
+    this.publish({ type: 'sessionDeleted', card, sessionId })
+  }
+
+  async addAttachments(cardId: number, paths: string[]): Promise<AttachmentView[]> {
+    const card = this.db.findCard(cardId)
+    if (!card || card.listId === null || card.orchestrates !== null) {
+      throw new BoardError('invalidCard')
+    }
+
+    ensureOnBoard(card)
+    this.ensureIdle(cardId)
+    const added: AttachmentView[] = []
+    for (const sourcePath of paths) {
+      const saved = await this.attachments.save(cardId, sourcePath)
+      try {
+        const row = this.db.addAttachment(cardId, saved)
+        added.push(toAttachmentView(row))
+      } catch (error) {
+        this.attachments.removeFile(cardId, saved.storedName, saved.textName)
+        throw error
+      }
+    }
+
+    if (added.length > 0) {
+      this.publishAttachments(cardId)
+    }
+
+    return added
+  }
+
+  removeAttachment(attachmentId: number): void {
+    const row = this.db.findAttachment(attachmentId)
+    if (!row) {
+      return
+    }
+
+    const card = this.db.findCard(row.cardId)
+    if (card) {
+      ensureOnBoard(card)
+      this.ensureIdle(card.id)
+    }
+
+    this.db.removeAttachment(attachmentId)
+    this.attachments.removeFile(row.cardId, row.storedName, row.textName)
+    this.publishAttachments(row.cardId)
+  }
+
+  getAttachmentFile(attachmentId: number): { path: string; mimeType: string; isImage: boolean; size: number } {
+    const row = this.db.findAttachment(attachmentId)
+    if (!row) {
+      throw new BoardError('attachmentNotFound')
+    }
+
+    const path = this.attachments.getFilePath(row.cardId, row.storedName)
+    if (!existsSync(path)) {
+      throw new BoardError('attachmentNotFound')
+    }
+
+    return { path, mimeType: row.mimeType, isImage: row.isImage, size: row.size }
   }
 
   move(id: number, listId: number, index: number): void {
     this.ensureListExists(listId)
     const card = this.db.findCard(id)
-    if (card) {
+    // Sessions without a card on the board and orchestrators are in no list, and stay that way.
+    if (card && card.listId !== null) {
       ensureOnBoard(card)
       // It would be worked on in another project than the one it was planned for.
       if (card.listId !== listId && this.orchestrator.holds(id)) {
@@ -212,7 +376,7 @@ export class BoardService {
   }
 
   // Starts a new session for a card. Only called when the user sends it to an agent, with a note for this session.
-  async start(id: number, agentId: string, note = ''): Promise<void> {
+  async start(id: number, agentId: string, note = '', isRemote = false): Promise<void> {
     const card = this.db.findCard(id)
     if (!card) {
       return
@@ -221,13 +385,63 @@ export class BoardService {
     const agent = this.findAgent(agentId)
     ensureOnBoard(card)
     this.ensureIdle(id)
-    await this.launch(card, agent, buildPrompt(card, note), null)
+    await this.launch(card, agent, buildPrompt(card, note), null, { writable: null, isRemote })
     // The card has a session of its own now.
     this.orchestrator.release(id)
   }
 
+  // Hands a card over to another agent in a fresh session with a summary of the previous session's work.
+  // If an agent is still running on the card, it is stopped first.
+  async handoff(id: number, agentId: string, note = '', isRemote = false): Promise<void> {
+    const card = this.db.findCard(id)
+    if (!card) {
+      return
+    }
+
+    const agent = this.findAgent(agentId)
+    ensureOnBoard(card)
+    if (card.orchestrates !== null) {
+      this.ensureListExists(card.orchestrates)
+      this.orchestrators.setAgent(card.orchestrates, agent.id)
+      this.publishSettings()
+      await this.orchestrator.handoff(card.orchestrates, note.trim(), isRemote)
+      return
+    }
+
+    if (this.orchestrator.holds(id)) {
+      throw new BoardError('cardWithOrchestrator')
+    }
+
+    if (!this.db.getLatestSession(id)) {
+      throw new BoardError('noConversation')
+    }
+
+    if (this.runner.isRunning(id)) {
+      await this.runner.stop(id)
+    }
+
+    const previous = this.db.getLatestSession(id)!
+    const listId = getListId(card)
+    const context = buildHandoffContext(this.db.getHistory(id)) ?? undefined
+    const previousProvider = this.options.list.find((x) => x.id === previous.agentId)?.provider ?? null
+    const permissions = this.permissions.resolve(listId)
+    const approved = this.db.getRequests(previous.id).filter((x) => x.state === 'approved').map((x) => x.permission)
+    const carriedPermissions = carryOverPermissions(approved, previousProvider, agent.provider)
+      .filter((x) => isStillAllowed(x, permissions, this.permissions.folder))
+    const prompt = card.listId !== null
+      ? buildPrompt(card, note)
+      : note.trim() || 'Continue the task from the previous session.'
+
+    await this.launch(
+      card, agent, prompt, null,
+      { writable: null, isRemote, context, folder: previous.folder, carriedPermissions },
+      previous.access
+    )
+    this.orchestrator.release(id)
+  }
+
   // Gives the card to the orchestrator of its project. Only called when the user does that.
-  async orchestrate(id: number, note = ''): Promise<void> {
+  async orchestrate(id: number, note = '', isRemote = false): Promise<void> {
     const card = this.db.findCard(id)
     if (!card) {
       return
@@ -241,17 +455,24 @@ export class BoardService {
       throw new BoardError(list?.context.missingFolder ? 'projectFolderMissing' : 'noProjectFolder')
     }
 
-    await this.orchestrator.add(card.listId, id, note.trim())
+    await this.orchestrator.add(card.listId, id, note.trim(), isRemote)
   }
 
-  // Starts a session without a card on the board. Only called when the user asks for it.
-  async startNew({ agentId, prompt, folder }: SessionInput): Promise<number> {
+  // Starts a session without a card on the board. Only called when the user asks for it in the desktop UI.
+  async startNew({ agentId, prompt, folder, access = 'readOnly' }: SessionInput): Promise<number> {
     const agent = this.findAgent(agentId)
+    const agentsAccess: AgentsAccess | null =
+      folder === null && (access === 'agentsFiles' || access === 'agentsFull') ? access : null
+    const targetFolder = agentsAccess !== null ? resolveProject(this.options.mainFolder) : folder
+    if (agentsAccess !== null && targetFolder === null) {
+      throw new BoardError('folderNotFound')
+    }
+
     const title = prompt.trim().split('\n', 1)[0].slice(0, MAX_TITLE_LENGTH)
-    const card = this.publishCard(this.db.addCard(null, checkInput({ title, description: '', folder })))
+    const card = this.publishCard(this.db.addCard(null, checkInput({ title, description: '', folder: targetFolder })))
 
     try {
-      await this.launch(card, agent, prompt.trim(), null)
+      await this.launch(card, agent, prompt.trim(), null, { writable: null }, agentsAccess)
       return card.id
     } catch (error) {
       this.remove(card.id)
@@ -259,8 +480,23 @@ export class BoardService {
     }
   }
 
+  // Like startNew, but the session belongs to a new card of a list, with the folder and the permissions of that list.
+  // Only called when the user asks for it. The card goes again when the agent can not start.
+  async startInList(listId: number, agentId: string, prompt: string, isRemote = false): Promise<void> {
+    const description = prompt.trim()
+    const title = description.split('\n', 1)[0].slice(0, MAX_TITLE_LENGTH)
+    const card = this.create(listId, { title, description: description === title ? '' : description })
+
+    try {
+      await this.start(card.id, agentId, '', isRemote)
+    } catch (error) {
+      this.remove(card.id)
+      throw error
+    }
+  }
+
   // Continues the latest session of the card with the same agent.
-  async reply(id: number, text: string): Promise<void> {
+  async reply(id: number, text: string, isRemote?: boolean): Promise<void> {
     const card = this.db.findCard(id)
     if (!card) {
       return
@@ -272,7 +508,7 @@ export class BoardService {
 
     ensureOnBoard(card)
     if (card.orchestrates !== null) {
-      return this.orchestrator.reply(card.orchestrates, text.trim())
+      return this.orchestrator.reply(card.orchestrates, text.trim(), isRemote)
     }
 
     this.ensureIdle(id)
@@ -283,8 +519,8 @@ export class BoardService {
       throw new BoardError('noConversation')
     }
 
-    if (!(await this.orchestrator.replyToTask(id, text.trim(), session, agent))) {
-      await this.launch(card, agent, text.trim(), session)
+    if (!(await this.orchestrator.replyToTask(id, text.trim(), session, agent, isRemote))) {
+      await this.launch(card, agent, text.trim(), session, { writable: null, isRemote })
     }
   }
 
@@ -335,25 +571,69 @@ export class BoardService {
     }
 
     const listId = getListId(card)
-    const problem = findRequestProblem(request, this.permissions.resolve(listId))
+    const problem = findRequestProblem(request, this.permissions.resolve(listId), this.permissions.folder)
     if (problem !== null) {
       return problem
     }
 
+    if (session.isRemote && !this.mayRemoteBuild() && isBuildCommand(request)) {
+      return 'Builds and tests are closed for messages from the phone. Go on without it and say what is left to check.'
+    }
+
     const known = this.db.getRequests(session.id).findLast((x) => isSameRequest(x.permission, request))
-    if (known?.state === 'approved') {
+    if (known?.state === 'approved' || this.startedWith.get(cardId)?.some((x) => isSameRequest(x, request))) {
       return 'The user allowed this already. If it is still refused, end your turn: it opens with the next message you get.'
     }
 
     if (known?.state !== 'waiting') {
       const agent = this.findAgent(session.agentId)
       const isPrefix = request.action === 'command' && this.options.providers[agent.provider].matchesCommandStart === true
-      this.db.addDecision(
+      const id = this.db.addDecision(
         session.id, this.db.getLists().find((x) => x.id === listId)?.name ?? '', reason, null, { ...request, ...(isPrefix && { isPrefix }) })
+      // Saved after this agent started. The user is not asked again, and the agent goes on after its turn.
+      if (this.getAlways(listId).some((x) => isSameRequest(x, request))) {
+        this.db.setDecisionState(id, 'approved')
+      }
+
       this.publishDecisions(cardId)
     }
 
     return null
+  }
+
+  // A phone only sees and uses the cards of the lists and their orchestrators. A session started without a card can
+  // have any folder and full access, so it stays on the computer.
+  isRemoteCard(id: number): boolean {
+    return this.db.isProjectCard(id) && !this.db.getLatestSession(id)?.access
+  }
+
+  // Only a card of a list can be started from the phone, not an orchestrator.
+  canStartRemotely(id: number): boolean {
+    return this.isRemoteCard(id) && this.db.findCard(id)!.listId !== null
+  }
+
+  getRemoteApproval(id: number): RemoteApproval {
+    const decision = this.db.findDecision(id)
+    if (decision?.state !== 'waiting') {
+      return 'closed'
+    }
+
+    if (!this.isRemoteCard(decision.cardId)) {
+      return 'local'
+    }
+
+    if (isNoteDecision(decision)) {
+      return 'note'
+    }
+
+    if (!isPermissionDecision(decision)) {
+      return 'local'
+    }
+
+    const card = this.db.findCard(decision.cardId)!
+    const listId = getListId(card)!
+    const folder = resolveProject(card.folder ?? this.getListFolder(listId))
+    return canAllowAlwaysRemotely(decision.permission!, folder) ? 'listRequest' : 'request'
   }
 
   // Only called when the user answers a proposal. Starts nothing, except that an agent goes on with what it was allowed.
@@ -376,6 +656,30 @@ export class BoardService {
 
     this.db.setDecisionState(id, isApproved ? 'approved' : 'rejected')
     this.publishDecisions(decision.cardId)
+  }
+
+  // Only called when the user allows a request for good. It answers the request and saves exactly it for the list.
+  async allowAlways(id: number): Promise<void> {
+    const decision = this.db.findDecision(id)
+    if (decision?.state !== 'waiting' || !decision.permission) {
+      return
+    }
+
+    const listId = getListId(this.db.findCard(decision.cardId)!)
+    if (listId === null) {
+      return
+    }
+
+    // First, so nothing is saved when the agent can not go on and the request waits again.
+    await this.answerRequest(decision, true)
+    this.permissions.addAlways(listId, decision.permission)
+    this.publishSettings()
+  }
+
+  removeAlways(listId: number, permission: PermissionRequest): void {
+    this.ensureListExists(listId)
+    this.permissions.removeAlways(listId, permission)
+    this.publishSettings()
   }
 
   // A running agent goes on when its turn ends.
@@ -429,6 +733,7 @@ export class BoardService {
       appearance: this.appearance.read(),
       permissions: this.permissions.read(),
       projectPermissions: this.permissions.readProjects(listIds),
+      savedPermissions: Object.fromEntries(listIds.map((id) => [id, this.permissions.readAlways(id)])),
       efforts: this.efforts.read(),
       servers: this.connections.describe(),
       orchestrator: this.orchestrators.read(listIds)
@@ -467,6 +772,7 @@ export class BoardService {
     this.ensureListExists(listId)
     this.orchestrators.setAgent(listId, this.findAgent(agentId).id)
     this.publishSettings()
+    this.orchestrator.onModelChanged(listId)
   }
 
   refreshQuotas(): Promise<void> {
@@ -487,15 +793,17 @@ export class BoardService {
   // Starts a new session, or continues the given one. The notes are read again for every new session, so the agent gets
   // them as they are now.
   private async launch(
-    card: CardView, agent: AgentDefinition, prompt: string, previous: SessionRow | null, options: LaunchOptions = { writable: null }
+    card: CardView, agent: AgentDefinition, prompt: string, previous: SessionRow | null, options: LaunchOptions = { writable: null },
+    initialAccess: AgentsAccess | null = null
   ): Promise<void> {
     const listId = getListId(card)
     const list = this.db.getLists().find((x) => x.id === listId)
-    // A conversation can only be continued in the folder it started in.
-    const named = previous ? previous.folder ?? card.folder : card.folder ?? this.getListFolder(listId)
+    const agentsAccess = previous ? previous.access : initialAccess
+    // A conversation can only be continued in the folder it started in. A handoff also stays in that folder.
+    const named = previous ? previous.folder ?? card.folder : options.folder ?? card.folder ?? this.getListFolder(listId)
     const folder = named === this.runner.getWorkspace(card.id) ? null : named
     // A session without a project or a folder may look into everything, but only changes its own empty folder.
-    const canReadAll = listId === null && card.folder === null && folder === null
+    const canReadAll = listId === null && card.folder === null && folder === null && agentsAccess === null
     const codeFolders = canReadAll ? collectReadable(getProjects(this.options.codeFolders, this.contexts.getProjectFolders())) : []
     const readable = canReadAll ? collectReadable([...this.contexts.getNotesFolders(), ...codeFolders]) : []
     const answers = previous ? this.db.getUnreportedDecisions(previous.id) : []
@@ -503,19 +811,45 @@ export class BoardService {
       ? describeAnswers(answers)
       : this.contexts.read(list?.name ?? null, agent.provider, options.writable === null ? folder : null)
     const overview = !previous && canReadAll ? this.contexts.describeOverview(codeFolders) : null
-    const text = [notes?.text, overview, options.context].filter(Boolean).join('\n\n')
+    const attachmentRows = this.db.getAttachmentRows(card.id)
+    const preparedAttachments = this.attachments.needsConversion(card.id, attachmentRows)
+      ? await this.attachments.prepareForAgent(
+          card.id,
+          attachmentRows,
+          (attachmentId, textName) => this.db.setAttachmentTextName(attachmentId, textName)
+        )
+      : this.attachments.describeForAgent(card.id, attachmentRows)
+    const text = [notes?.text, overview, options.context, preparedAttachments?.text].filter(Boolean).join('\n\n')
     // A conversation keeps the effort an orchestrator chose for it.
     const effort = options.effort ?? previous?.effort ?? null
+    const always = this.getAlways(listId).filter((x) => options.writable === null || x.action === 'read')
+    // A start that is refused leaves a running agent as it is.
+    if (!this.runner.isRunning(card.id)) {
+      this.startedWith.set(card.id, always)
+    }
+
+    const isRemote = options.isRemote ?? Boolean(previous?.isRemote)
     await this.runner.start(
       { ...card, folder }, agent, prompt, previous, text ? { source: notes?.source ?? '', text } : null,
-      { ...this.getAccess(card, options, readable), granted: this.getGranted(previous, options) },
+      {
+        ...this.getAccess(card, { ...options, isRemote }, readable, preparedAttachments?.folder ?? null, agentsAccess),
+        granted: this.getGranted(previous, options, always)
+      },
       options.orchestratorTools !== undefined || this.orchestrator.isTask(card.id), this.efforts.resolve(agent.id, effort))
+    // Right after the start, so it is stored before the agent can ask for anything.
+    const newSessionId = this.db.getLatestSession(card.id)!.id
+    this.db.setSessionRemote(newSessionId, isRemote)
     if (effort && !previous) {
-      this.db.setSessionEffort(this.db.getLatestSession(card.id)!.id, effort)
+      this.db.setSessionEffort(newSessionId, effort)
+    }
+    if (!previous && options.writable === null && options.carriedPermissions) {
+      for (const permission of options.carriedPermissions) {
+        this.db.addApprovedRequest(newSessionId, list?.name ?? '', permission)
+      }
     }
     this.db.markReported(answers)
     if (!previous && card.decisions.some((x) => x.permission)) {
-      this.db.closeOldRequests(card.id, this.db.getLatestSession(card.id)!.id)
+      this.db.closeOldRequests(card.id, newSessionId)
       this.publishDecisions(card.id)
     }
 
@@ -542,22 +876,46 @@ export class BoardService {
 
   // An agent that shares the project with others gets no servers, because nothing limits what a server changes. The same
   // goes for deleting files and for git, also for a session that may read all projects.
-  private getAccess(card: CardView, { writable, canBuild = false, orchestratorTools = [] }: LaunchOptions, readable: string[] = []): AgentAccess {
+  private getAccess(
+    card: CardView, { writable, canBuild = false, orchestratorTools = [], isRemote = false }: LaunchOptions,
+    readable: string[] = [], attachmentFolder: string | null = null, agentsAccess: AgentsAccess | null = null
+  ): AgentAccess {
+    const isRemoteLimited = isRemote && !this.mayRemoteBuild()
     const list = this.db.getLists().find((x) => x.id === getListId(card))
     const servers = list && writable === null ? this.connections.read(list.name) : {}
     const allowed = this.permissions.resolve(list?.id ?? null)
     const closed = { deleteFiles: false, commit: false, push: false }
+    const permissions: Permissions =
+      agentsAccess === 'agentsFull' ? { ...allowed, deleteFiles: true, commit: true, push: true }
+        : agentsAccess === 'agentsFiles' ? { ...allowed, deleteFiles: true, commit: false, push: false }
+          : writable !== null ? { ...closed, publishArtifacts: false }
+            : readable.length > 0 ? { ...allowed, ...closed }
+              : allowed
     return {
-      servers, closedTools: this.connections.getClosedTools(servers), readable, writable, canBuild, orchestratorTools,
-      permissions: writable !== null ? { ...closed, publishArtifacts: false } : readable.length > 0 ? { ...allowed, ...closed } : allowed
+      servers, closedTools: this.connections.getClosedTools(servers), readable, agentsAccess, attachmentFolder, writable,
+      canBuild: canBuild && !isRemoteLimited, isRemoteLimited, orchestratorTools, permissions
     }
   }
 
-  // Counts for one conversation, and only while its agent has the whole project.
-  private getGranted(previous: SessionRow | null, { writable }: LaunchOptions): PermissionRequest[] {
-    return previous && writable === null
-      ? this.db.getRequests(previous.id).filter((x) => x.state === 'approved').map((x) => x.permission)
-      : []
+  // What the user allowed for the conversation counts only while its agent has the whole project. Of the saved
+  // permissions, an agent that shares the project only gets those for reading, which can not get in the way of others.
+  private getGranted(previous: SessionRow | null, { writable, carriedPermissions }: LaunchOptions, always: PermissionRequest[]): PermissionRequest[] {
+    const approved = writable !== null
+      ? []
+      : previous
+        ? this.db.getRequests(previous.id).filter((x) => x.state === 'approved').map((x) => x.permission)
+        : (carriedPermissions ?? [])
+    return [...approved, ...always.filter((x) => !approved.some((y) => isSameRequest(x, y)))]
+  }
+
+  // The saved permissions of a list that count with its settings as they are now.
+  private getAlways(listId: number | null): PermissionRequest[] {
+    if (listId === null) {
+      return []
+    }
+
+    const permissions = this.permissions.resolve(listId)
+    return this.permissions.readAlways(listId).filter((x) => isStillAllowed(x, permissions, this.permissions.folder))
   }
 
   // Where the cards of the list without a folder of their own work. It can be a code folder that can not be reached,
@@ -598,6 +956,10 @@ export class BoardService {
     this.publish({ type: 'decisions', cardId, decisions: this.db.getWaitingDecisions(cardId) })
   }
 
+  private publishAttachments(cardId: number): void {
+    this.publish({ type: 'attachments', cardId, attachments: this.db.getAttachments(cardId) })
+  }
+
   private publishCard(id: number): CardView {
     const card = this.db.findCard(id)!
     this.publish({ type: 'card', card })
@@ -624,11 +986,17 @@ function checkListName(name: string): string {
   return name.trim()
 }
 
-function checkInput(input: CardInput): CardInput {
-  const title = input.title.trim()
+function checkTitle(text: string): string {
+  const title = text.trim()
   if (!title) {
     throw new BoardError('invalidCard')
   }
+
+  return title
+}
+
+function checkInput(input: CardInput): CardInput {
+  const title = checkTitle(input.title)
 
   const folder = resolveProject(input.folder)
   if (input.folder !== null && folder === null) {

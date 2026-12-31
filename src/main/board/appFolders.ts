@@ -13,6 +13,8 @@ export class AppFolders {
   readonly efforts: string
   readonly orchestrator: string
   readonly appearance: string
+  // The server for the phone, with its key.
+  readonly remote: string
 
   constructor(data: string) {
     this.data = data
@@ -23,6 +25,7 @@ export class AppFolders {
     this.efforts = join(data, 'efforts.json')
     this.orchestrator = join(data, 'orchestrator.json')
     this.appearance = join(data, 'appearance.json')
+    this.remote = join(data, 'remote.json')
     mkdirSync(data, { recursive: true })
   }
 
@@ -54,6 +57,14 @@ export class AppFolders {
   removeSetupFiles(cardId: number): void {
     rmSync(this.getSetupFolder(cardId), { recursive: true, force: true })
   }
+
+  getAttachmentFolder(cardId: number): string {
+    return join(this.data, 'attachments', String(cardId))
+  }
+
+  removeAttachments(cardId: number): void {
+    rmSync(this.getAttachmentFolder(cardId), { recursive: true, force: true })
+  }
 }
 
 // Collects every valid project folder from the configured parent folders and the given paths.
@@ -84,6 +95,11 @@ function readSubfolders(folder: string): string[] {
   } catch {
     return []
   }
+}
+
+// The real path, also when its end does not exist yet, so a link on the way can not hide where it leads.
+export function resolveLinks(path: string): string {
+  return tryRealpath(path) ?? (dirname(path) === path ? path : join(resolveLinks(dirname(path)), basename(path)))
 }
 
 function tryRealpath(path: string): string | null {

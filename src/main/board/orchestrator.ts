@@ -1,25 +1,35 @@
 import { realpathSync } from 'node:fs'
-import { dirname, join, normalize } from 'node:path'
-import type { BoardEvent, CardView, Effort, Orchestration, OrchestratorSettings, SessionView, StepView, TaskState } from '../../shared/types'
+import { join, normalize } from 'node:path'
+import type {
+  BoardEvent, CardView, DelegationSource, DelegationState, Effort, Orchestration, OrchestratorSettings, PermissionRequest, SessionView,
+  StepView, TaskState
+} from '../../shared/types'
 import { get, getList, getText } from '../agents/json'
 import type { AgentDefinition, AgentOptions } from '../agents/options'
+import { describePermission } from '../agents/rules'
 import { type AgentRunner, overlaps } from './agentRunner'
-import { isSameOrInside } from './appFolders'
+import { isSameOrInside, resolveLinks } from './appFolders'
 import { BoardError } from './boardError'
 import { type OrchestratorTools, Refusal } from './boardTools'
 import type { Database, SessionRow } from './database'
+import { buildHandoffContext } from './handoff'
 
 // Names of the tools below, which are opened only for the orchestrator.
-const TOOLS = ['get_tasks', 'read_task', 'assign_task', 'continue_task', 'stop_task']
+const TOOLS = ['get_tasks', 'read_task', 'assign_task', 'continue_task', 'stop_task', 'delegate_task']
 
 // Without a limit, a task that can not work would use up the quota.
 const MAX_STARTS = 2
-const MAX_ANSWER_LENGTH = 4000
+const MAX_DELEGATIONS_PER_TASK = 3
+const MAX_TITLE_LENGTH = 200
+const MAX_ANSWER_LENGTH = 8000
 const MAX_STEPS = 30
 // Used when agents.json of the data folder names none.
 const MIN_QUOTA = 0.1
 const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
 const ACTIVE: TaskState[] = ['new', 'waiting', 'running']
+const OPEN_DELEGATION: DelegationState[] = ['running', 'waiting']
+const ORCHESTRATOR_HANDOFF_NOTE =
+  'Continue coordinating this project from where the previous orchestrator model stopped. Review the current tasks and delegations below and do not repeat work that is already done.'
 
 // These have a meaning in the permissions of the command-line tools.
 const SPECIAL_CHARACTERS = /[*?[\]{}()!,\\\p{Cc}]/u
@@ -32,15 +42,18 @@ When there is a new task:
    - Small and clear work: a fast and light agent, with a low effort.
    - Everyday programming: an agent for everyday programming.
    - An agent marked "needs a reason": only when the task is really hard, or a lighter agent has failed it. Say why in "reason". A task that is only important or long is not hard.
+   - An agent marked "Lowest priority": use only as a last resort, when no other suitable agent can take the task (quota low or a task failed).
    When a light agent fails a task because it was too much for it, give it to a stronger one. A task can only be started twice.
    Take the lowest effort that does the task well. get_tasks shows which ones are open, the highest is set by the user. Without "effort" the highest is used.
-   Mind how much quota each provider has left: prefer the provider with more left. No agent is started when its provider is nearly used up.
+   Mind how much quota each provider or quota group has left: prefer the one with more left among agents of the same priority. No agent is started when its quota group is nearly used up.
 3. Choose what the agent may change. Tasks whose files do not overlap run at the same time, the others wait for each other by themselves.
    - "read": nothing. For research, reviews and plans.
    - "files": only the files and folders you name. For work that is clearly limited to them. Leave out files another agent changes.
    - "project": everything, as the only agent that writes. The only choice with MCP servers (such as an open editor), builds, tests, deleting files, commit or push. Take it also when you are not sure.
 4. Call assign_task. In the instructions, give the agent what it can not know: which files matter, what others are working on, what to leave alone. It gets the text of the card anyway.
-Assign every new task before you end your turn. Then end it. You are called again when an agent has ended or the user adds something, so never wait or check again in a loop.
+If part of a task belongs to another project (listed under "Other projects"), call delegate_task to create a new card in that project and hand it to its orchestrator. Never pick or move existing cards from the board. A task that was delegated from another project can not delegate further. You are called again when a delegated task finishes, fails, or needs the user, so end your turn and never wait in a loop. read_task and stop_task work for delegated tasks too.
+A task you only delegated counts as done when you have heard that its delegated tasks finished and you end that turn without assigning it. If a part of it is left to do in this project, call assign_task in that turn at the latest.
+Assign or delegate every new task before you end your turn. Then end it. You are called again when an agent or delegated task has ended or the user adds something, so never wait or check again in a loop.
 
 When an agent has ended: read its answer. If the task failed, find out why. Tasks that wait for it stay where they are until you decide: continue_task gives the same agent one more message, assign_task starts the task again with another agent or lets a waiting task go on without it. Ask the user only when you can not solve it: say what you need and end your turn.
 
@@ -64,6 +77,24 @@ interface Task {
   isContinuing: boolean
   starts: number
   isContinued: boolean
+  delegatedFrom: DelegationSource | null
+  delegationCount: number
+  // The user gave it from the phone.
+  isRemote: boolean
+}
+
+interface Delegation {
+  fromListId: number
+  fromCardId: number
+  toListId: number
+  toCardId: number
+  state: DelegationState
+  // Last state reported to the sender orchestrator, so the same news is not sent twice.
+  reportedState: DelegationState | null
+  // The sender orchestrator got a turn that knows it has finished.
+  isHeard: boolean
+  // It ended before the task was delegated or given again, so it does not decide any more how that goes.
+  isReplaced: boolean
 }
 
 interface Project {
@@ -71,12 +102,20 @@ interface Project {
   // The card with the session of the orchestrator.
   cardId: number
   tasks: Map<number, Task>
+  // Tasks this orchestrator delegated to other projects, keyed by the created card id.
+  delegations: Map<number, Delegation>
   // What the orchestrator does not know yet, and what it was told in this turn.
   news: string[]
   told: string[]
   isBusy: boolean
   // The next turn starts a new conversation.
   isFresh: boolean
+  // Sessions with an id greater than this belong to the current orchestration. Null when continuing a settled one.
+  baseSessionId: number | null
+  // True while handoff is stopping the running orchestrator turn so onEnded does not wake or settle prematurely.
+  isHandingOff: boolean
+  // Text from the phone reached the orchestrator, and so what it tells its agents. A message on the computer ends that.
+  isRemote: boolean
 }
 
 export interface LaunchOptions {
@@ -87,6 +126,12 @@ export interface LaunchOptions {
   orchestratorTools?: string[]
   // Goes before the prompt, but is not shown in the session.
   context?: string
+  // Keeps the working folder of a handed-off session when starting a new one.
+  folder?: string | null
+  // Session-scoped permissions carried over from a handed-off session.
+  carriedPermissions?: PermissionRequest[]
+  // The message comes from the phone. Without it, a continued session stays what it was.
+  isRemote?: boolean
 }
 
 // What the orchestrators need from the board.
@@ -96,7 +141,13 @@ export interface OrchestratorBoard {
   describeTask(card: CardView, note: string): string
   // Folder of the project a card is worked on in. Null when it has none or it can not be reached.
   getFolder(card: CardView): string | null
+  // Folder of a list (project). Null when it has none or it can not be reached.
+  getListFolder(listId: number): string | null
+  // Creates a new card in the target list and notifies the board.
+  createCard(listId: number, input: { title: string; description: string }): CardView
   getSettings(): OrchestratorSettings
+  // What the user always allows for the cards of a list.
+  getAlways(listId: number): PermissionRequest[]
   // Efforts an agent may get, from low to high. Empty when its model has none.
   getEfforts(agentId: string): Effort[]
 }
@@ -118,9 +169,15 @@ export class Orchestrator implements OrchestratorTools {
   }
 
   describe(): Orchestration[] {
-    return [...this.projects.values()].map(({ listId, cardId, isBusy, tasks }) => ({
+    return [...this.projects.values()].map(({ listId, cardId, isBusy, tasks, delegations }) => ({
       listId, cardId, isBusy,
-      tasks: [...tasks.values()].map((x) => ({ cardId: x.cardId, state: x.state, agentId: x.agent?.id ?? null, waitsFor: getBlockers(tasks, x) }))
+      tasks: [...tasks.values()].map((x) => ({
+        cardId: x.cardId, state: x.state, agentId: x.agent?.id ?? null, waitsFor: getBlockers(tasks, x),
+        ...(x.delegatedFrom && { delegatedFrom: x.delegatedFrom })
+      })),
+      delegations: [...delegations.values()].map(({ toCardId, toListId, fromCardId, state }) => ({
+        cardId: toCardId, listId: toListId, fromCardId, state
+      }))
     }))
   }
 
@@ -135,14 +192,16 @@ export class Orchestrator implements OrchestratorTools {
   }
 
   // Only called when the user gives the card to the orchestrator.
-  async add(listId: number, cardId: number, note: string): Promise<void> {
+  async add(listId: number, cardId: number, note: string, isRemote = false): Promise<void> {
     this.release(cardId)
     const project = this.projects.get(listId) ?? this.open(listId, true)
+    project.isRemote ||= isRemote
+    replaceEnded(project, cardId, ['done', 'failed', 'stopped'])
     const news = describeNew(cardId)
     project.news.push(news)
     project.tasks.set(cardId, {
       cardId, note, state: 'new', waitsFor: new Set(), agent: null, effort: null, writable: null, prompt: '', isContinuing: false, starts: 0,
-      isContinued: false
+      isContinued: false, delegatedFrom: null, delegationCount: 0, isRemote
     })
     this.publishAll()
 
@@ -157,14 +216,16 @@ export class Orchestrator implements OrchestratorTools {
   }
 
   // The user writes to an orchestrator. That also lets it try again what it had given up.
-  async reply(listId: number, text: string): Promise<void> {
+  async reply(listId: number, text: string, isRemote = false): Promise<void> {
     const project = this.projects.get(listId) ?? this.open(listId, false)
     if (project.isBusy) {
       throw new BoardError('cardRunning')
     }
 
+    project.isRemote = isRemote
+
     for (const task of project.tasks.values()) {
-      Object.assign(task, { starts: 0, isContinued: false } satisfies Partial<Task>)
+      Object.assign(task, { starts: 0, isContinued: false, delegationCount: 0 } satisfies Partial<Task>)
     }
 
     project.news.push(text)
@@ -177,8 +238,54 @@ export class Orchestrator implements OrchestratorTools {
     }
   }
 
+  // Called when the user changes the orchestrator model for a project in Settings.
+  // If the orchestrator is idle with unprocessed news (for example after a quota failure), it wakes up on the new model.
+  onModelChanged(listId: number): void {
+    const project = this.projects.get(listId)
+    if (project && !project.isBusy && project.news.length > 0) {
+      this.wakeLater(project)
+    }
+  }
+
+  // Hands an orchestrator over to the currently configured model. Stops an in-progress orchestrator turn without
+  // touching its sub-agents, then wakes the orchestrator with the new model.
+  async handoff(listId: number, note: string, isRemote = false): Promise<void> {
+    const project = this.projects.get(listId) ?? this.open(listId, false)
+    if (project.isBusy && this.runner.isRunning(project.cardId)) {
+      project.isHandingOff = true
+      try {
+        await this.runner.stop(project.cardId)
+      } finally {
+        project.isHandingOff = false
+      }
+    }
+
+    project.isRemote = isRemote
+    for (const task of project.tasks.values()) {
+      Object.assign(task, { starts: 0, isContinued: false, delegationCount: 0 } satisfies Partial<Task>)
+    }
+
+    const added = note || (project.news.length === 0 ? 'Continue coordinating the project from the previous session.' : '')
+    if (added) {
+      project.news.push(added)
+    }
+
+    try {
+      await this.wake(project)
+    } catch (error) {
+      if (added) {
+        project.news = project.news.filter((x) => x !== added)
+      }
+
+      this.settle(project)
+      throw error
+    }
+  }
+
   // The user writes to the agent of a task that has ended. Returns false when the card is no task.
-  async replyToTask(cardId: number, text: string, previous: SessionRow, agent: AgentDefinition): Promise<boolean> {
+  async replyToTask(
+    cardId: number, text: string, previous: SessionRow, agent: AgentDefinition, isRemote?: boolean
+  ): Promise<boolean> {
     const task = this.findTask(cardId)?.task
     if (!task) {
       return false
@@ -186,9 +293,10 @@ export class Orchestrator implements OrchestratorTools {
 
     const { state } = task
     task.state = 'running'
+    this.markDelegationRunning(task)
     this.publishAll()
     try {
-      await this.board.launch(this.db.findCard(cardId)!, agent, text, previous, { writable: task.writable })
+      await this.board.launch(this.db.findCard(cardId)!, agent, text, previous, { writable: task.writable, isRemote })
       return true
     } catch (error) {
       task.state = state
@@ -203,9 +311,18 @@ export class Orchestrator implements OrchestratorTools {
     if (project) {
       // Without its project, nothing starts after the agents have ended.
       this.projects.delete(project.listId)
+      const incoming = [...project.tasks.values()].filter((x) => x.delegatedFrom !== null)
+      const outgoing = [...project.delegations.values()].filter((x) => OPEN_DELEGATION.includes(x.state))
       this.publishAll()
       const cards = [project.cardId, ...project.tasks.keys()].filter((x) => this.runner.isRunning(x))
-      await Promise.all(cards.map((x) => this.runner.stop(x)))
+      await Promise.all([
+        ...cards.map((x) => this.runner.stop(x)),
+        ...outgoing.map((x) => this.cancelDelegatedTask(x.toListId, x.toCardId))
+      ])
+      for (const task of incoming) {
+        this.notifyDelegationStopped(task, 'stopped by the user')
+      }
+
       this.advance()
       return true
     }
@@ -224,8 +341,12 @@ export class Orchestrator implements OrchestratorTools {
     if (found && found.task.state !== 'running') {
       const { project, task } = found
       project.tasks.delete(cardId)
-      if (ACTIVE.includes(task.state)) {
+      if (ACTIVE.includes(task.state) && (project.tasks.size > 0 || hasOpenDelegations(project))) {
         project.news.push(`The user took task #${cardId} back.`)
+      }
+
+      if (task.delegatedFrom) {
+        this.notifyDelegationStopped(task, 'taken back by the user')
       }
 
       this.advance()
@@ -256,8 +377,8 @@ export class Orchestrator implements OrchestratorTools {
       ({ name, description, inputSchema: { type: 'object', properties, required } })
 
     return [
-      define('get_tasks', 'Shows all tasks with their state, what the running agents do right now, and the agents to choose from.', {}, []),
-      define('read_task', 'Shows the latest steps and the last answer of the agent of a task.', { task }, ['task']),
+      define('get_tasks', 'Shows all tasks with their state, what the running agents do right now, delegated tasks, other projects, and the agents to choose from.', {}, []),
+      define('read_task', 'Shows the latest steps and the last answer of the agent of a task or a delegated task.', { task }, ['task']),
       define('assign_task',
         'Gives a new, waiting or failed task to an agent. It starts by itself as soon as no other agent changes the same files ' +
         'and a place is free. Calling it again for a waiting task replaces the plan.', {
@@ -278,7 +399,15 @@ export class Orchestrator implements OrchestratorTools {
         }, ['task', 'agent', 'access']),
       define('continue_task', 'Sends one more message to the agent of a task that is done or failed. Possible once per task.',
         { task, message: text('What the agent should do now') }, ['task', 'message']),
-      define('stop_task', 'Stops the running agent of a task, for example when it is on the wrong way. The task then counts as failed.', { task }, ['task'])
+      define('stop_task', 'Stops the running agent of a task, or cancels an active delegated task. A local task then counts as failed.', { task }, ['task']),
+      define('delegate_task',
+        'Creates a new card in another project and hands it to that project\'s orchestrator. Never picks or moves existing cards. ' +
+        'You are called again when it finishes, fails, or needs the user.', {
+          task: { type: 'integer', description: 'Number of the task in this project that needs this work' },
+          project: text('Name of the target project from "Other projects"'),
+          title: text('Short title of the new card in the target project, in the language of the user'),
+          description: text('All details the target orchestrator needs to carry out the task')
+        }, ['task', 'project', 'title', 'description'])
     ]
   }
 
@@ -298,8 +427,18 @@ export class Orchestrator implements OrchestratorTools {
 
     const id = Number(get(input, 'task'))
     const task = project.tasks.get(id)
+    const delegation = project.delegations.get(id)
+    if (name === 'read_task' && !task && delegation) {
+      return this.readDelegation(delegation)
+    }
+
+    if (name === 'stop_task' && !task && delegation) {
+      return this.stopDelegation(delegation)
+    }
+
     if (!task) {
-      throw new Refusal(`There is no such task. The tasks are: ${[...project.tasks.keys()].map((x) => `#${x}`).join(', ')}`)
+      const known = [...project.tasks.keys(), ...(name === 'read_task' || name === 'stop_task' ? project.delegations.keys() : [])]
+      throw new Refusal(`There is no such task. The tasks are: ${known.map((x) => `#${x}`).join(', ')}`)
     }
 
     switch (name) {
@@ -309,6 +448,8 @@ export class Orchestrator implements OrchestratorTools {
         return this.assign(project, task, input)
       case 'continue_task':
         return this.continue(project, task, getText(input, 'message')?.trim() ?? '')
+      case 'delegate_task':
+        return this.delegate(project, task, input)
       default:
         if (task.state !== 'running') {
           throw new Refusal('No agent works on this task.')
@@ -319,6 +460,91 @@ export class Orchestrator implements OrchestratorTools {
         task.state = 'failed'
         return 'The agent is being stopped.'
     }
+  }
+
+  private delegate(project: Project, task: Task, input: unknown): string {
+    if (task.delegatedFrom !== null) {
+      throw new Refusal('A task delegated from another project can not delegate further.')
+    }
+
+    if (task.state === 'stopped') {
+      throw new Refusal('The user stopped this task. Leave it.')
+    }
+
+    if (task.delegationCount >= MAX_DELEGATIONS_PER_TASK) {
+      throw new Refusal(`This task has already delegated ${MAX_DELEGATIONS_PER_TASK} tasks, which is the limit.`)
+    }
+
+    const title = getText(input, 'title')?.trim().slice(0, MAX_TITLE_LENGTH) ?? ''
+    const description = getText(input, 'description')?.trim() ?? ''
+    if (!title || !description) {
+      throw new Refusal(title ? 'The description is missing.' : 'The title is missing.')
+    }
+
+    const targetName = getText(input, 'project')?.trim() ?? ''
+    const lists = this.db.getLists()
+    const targetList = lists.find((x) => x.name === targetName)
+    if (!targetList) {
+      const others = this.getOtherProjects(project.listId).map((x) => x.name).join(', ')
+      throw new Refusal(`There is no such project. Other projects: ${others || 'none'}.`)
+    }
+
+    if (targetList.id === project.listId) {
+      throw new Refusal('Can not delegate to the same project. Use assign_task instead.')
+    }
+
+    if (this.board.getListFolder(targetList.id) === null) {
+      throw new Refusal(`Project "${targetList.name}" has no reachable project folder.`)
+    }
+
+    if (this.reaches(targetList.id, project.listId)) {
+      throw new Refusal(`Can not delegate to "${targetList.name}" because it is already waiting for this project.`)
+    }
+
+    const card = this.board.createCard(targetList.id, { title, description })
+    const target = this.projects.get(targetList.id) ?? this.open(targetList.id, true)
+    const note = `Delegated from project "${this.getListName(project.listId)}" (task #${task.cardId}).`
+    target.news.push(describeNew(card.id))
+    target.tasks.set(card.id, {
+      cardId: card.id, note, state: 'new', waitsFor: new Set(), agent: null, effort: null, writable: null, prompt: '',
+      isContinuing: false, starts: 0, isContinued: false,
+      delegatedFrom: { listId: project.listId, cardId: task.cardId }, delegationCount: 0,
+      isRemote: task.isRemote || project.isRemote
+    })
+    target.isRemote ||= task.isRemote || project.isRemote
+
+    replaceEnded(project, task.cardId, ['failed', 'stopped'])
+    project.delegations.set(card.id, {
+      fromListId: project.listId, fromCardId: task.cardId, toListId: targetList.id, toCardId: card.id,
+      state: 'running', reportedState: null, isHeard: false, isReplaced: false
+    })
+    task.delegationCount += 1
+    project.news = project.news.filter((x) => x !== describeNew(task.cardId))
+    this.publishAll()
+    this.wakeLater(target)
+    return `Delegated to "${targetList.name}" as task #${card.id}. You will be called again when it finishes, fails, or needs the user.`
+  }
+
+  private stopDelegation(delegation: Delegation): string {
+    if (!OPEN_DELEGATION.includes(delegation.state)) {
+      throw new Refusal('This delegated task is not active.')
+    }
+
+    delegation.state = 'stopped'
+    delegation.reportedState = 'stopped'
+    this.publishAll()
+    void this.cancelDelegatedTask(delegation.toListId, delegation.toCardId)
+    return 'The delegated task is being stopped.'
+  }
+
+  private readDelegation(delegation: Delegation): string {
+    const card = this.db.findCard(delegation.toCardId)
+    const targetName = this.getListName(delegation.toListId)
+    const steps = this.getWork(delegation.toCardId)
+    const targetCardId = this.db.findOrchestrator(delegation.toListId)
+    return `Delegated task #${delegation.toCardId} in "${targetName}"${card ? ` ("${card.title}")` : ''}: ${delegation.state}\n\n` +
+      `Latest steps:\n${steps.slice(-MAX_STEPS).map((x) => `- ${describeStep(x)}`).join('\n') || 'none'}\n\n` +
+      this.describeDelegatedResult(delegation.toCardId, targetCardId)
   }
 
   private assign(project: Project, task: Task, input: unknown): string {
@@ -358,6 +584,7 @@ export class Orchestrator implements OrchestratorTools {
       agent, effort, writable, prompt: getText(input, 'instructions')?.trim() ?? '', isContinuing: false, state: 'waiting',
       waitsFor: new Set([...after, ...this.findOverlaps(project, task, writable)])
     } satisfies Partial<Task>)
+    this.markDelegationRunning(task)
     // It came during this turn and is planned already, so it needs no turn of its own.
     project.news = project.news.filter((x) => x !== describeNew(task.cardId))
     this.advance()
@@ -386,6 +613,7 @@ export class Orchestrator implements OrchestratorTools {
       prompt: message, isContinuing: true, isContinued: true, state: 'waiting',
       waitsFor: new Set(this.findOverlaps(project, task, task.writable))
     } satisfies Partial<Task>)
+    this.markDelegationRunning(task)
     this.advance()
     return this.describeStart(project, task)
   }
@@ -443,45 +671,58 @@ export class Orchestrator implements OrchestratorTools {
     this.publishAll()
   }
 
-  // The task counts as failed until the orchestrator plans it again. It can not choose the same provider while the
+  // The task counts as failed until the orchestrator plans it again. It can not choose the same quota group while the
   // quota stays that low, so this does not go round in circles.
   private holdBack(project: Project, task: Task, shortage: string): void {
     task.state = 'failed'
     // The message never reached the agent.
     task.isContinued &&= !task.isContinuing
-    project.news.push(`Task #${task.cardId} was not started: ${shortage} Give it to an agent of another provider, or tell the user.`)
+    project.news.push(`Task #${task.cardId} was not started: ${shortage} Give it to an agent of another provider or quota group, or tell the user.`)
     this.wakeLater(project)
   }
 
   // Null when there is enough left, or nobody knows how much.
-  private findShortage({ provider }: AgentDefinition): string | null {
-    const window = this.runner.getFullestWindow(provider)
+  private findShortage({ provider, quotaGroup }: AgentDefinition): string | null {
+    const window = this.runner.getFullestWindow(provider, quotaGroup)
     const left = window && Math.round(100 - window.utilization * 100)
     const minimum = Math.round((this.options.orchestrator.minQuota ?? MIN_QUOTA) * 100)
+    const label = this.getQuotaLabel(provider, quotaGroup)
     return window && left! < minimum
-      ? `${this.options.providers[provider].name} has only ${left}% of its ${window.name} quota left, less than ${minimum}%` +
+      ? `${label} has only ${left}% of its ${window.name} quota left, less than ${minimum}%` +
         `${window.resets ? ` (starts again: ${window.resets})` : ''}.`
       : null
+  }
+
+  private getQuotaLabel(provider: string, quotaGroup?: string): string {
+    const info = this.options.providers[provider]
+    return quotaGroup ? (info.quotaGroups?.[quotaGroup] ?? `${info.name} (${quotaGroup})`) : info.name
   }
 
   private ensureQuota(agent: AgentDefinition): void {
     const shortage = this.findShortage(agent)
     if (shortage) {
-      throw new Refusal(`${shortage} Choose an agent of another provider, or tell the user and end your turn.`)
+      throw new Refusal(`${shortage} Choose an agent of another provider or quota group, or tell the user and end your turn.`)
     }
   }
 
   private async startTask(project: Project, task: Task): Promise<void> {
     const card = this.db.findCard(task.cardId)!
     const previous = task.isContinuing ? (this.db.getLatestSession(task.cardId) ?? null) : null
+    const handoffContext = !task.isContinuing && task.starts > 0
+      ? (buildHandoffContext(this.db.getHistory(task.cardId)) ?? undefined)
+      : undefined
     const instructions = task.prompt && `From the orchestrator that plans the tasks of this project:\n${task.prompt}`
     task.state = 'running'
     task.starts += task.isContinuing ? 0 : 1
+    this.markDelegationRunning(task)
 
     try {
       await this.board.launch(
         card, task.agent!, previous ? task.prompt : [this.board.describeTask(card, task.note), instructions].filter(Boolean).join('\n\n'),
-        previous, { writable: task.writable, effort: task.effort })
+        previous, {
+          writable: task.writable, effort: task.effort, context: handoffContext,
+          isRemote: task.isRemote || project.isRemote || Boolean(previous?.isRemote)
+        })
     } catch (error) {
       console.error(`Starting card ${task.cardId} failed`, error)
       task.state = 'failed'
@@ -507,8 +748,17 @@ export class Orchestrator implements OrchestratorTools {
       }
 
       orchestrator.told = []
+      if (session.state === 'finished') {
+        finishDelegated(orchestrator)
+      }
 
-      if (hasNews) {
+      if (session.state === 'failed') {
+        this.reportTargetOrchestratorFailure(orchestrator, session.error ?? 'failed')
+      } else if (session.state === 'finished' && !hasNews) {
+        this.syncDelegationsForTarget(orchestrator)
+      }
+
+      if (hasNews && !orchestrator.isHandingOff) {
         this.wakeLater(orchestrator)
       }
     } else if (found) {
@@ -523,7 +773,7 @@ export class Orchestrator implements OrchestratorTools {
 
     // Any agent that ends can make room, also one the user started.
     this.advance()
-    if (orchestrator) {
+    if (orchestrator && !orchestrator.isHandingOff) {
       this.settle(orchestrator)
     }
   }
@@ -536,13 +786,14 @@ export class Orchestrator implements OrchestratorTools {
 
   private describeAnswer(cardId: number): string {
     const answer = this.getSteps(cardId).findLast((x) => x.kind === 'text' && x.parentKey === null)?.body
-    return answer ? `Last answer of the agent:\n<answer>\n${answer.slice(-MAX_ANSWER_LENGTH)}\n</answer>` : 'The agent gave no answer.'
+    return answer ? `Last answer of the agent:\n<answer>\n${shortenAnswer(answer)}\n</answer>` : 'The agent gave no answer.'
   }
 
   // Errors have nobody to go to here. The news stay, so the next event tries again.
   private wakeLater(project: Project): void {
     void this.wake(project).catch((error: unknown) => {
       console.error(`Waking the orchestrator of list ${project.listId} failed`, error)
+      this.reportTargetOrchestratorFailure(project, error instanceof Error ? error.message : String(error))
       this.settle(project)
     })
   }
@@ -564,10 +815,17 @@ export class Orchestrator implements OrchestratorTools {
       const agent = this.options.list.find((x) => x.id === this.board.getSettings().agents[project.listId])!
       const latest = this.db.getLatestSession(project.cardId)
       const previous = !project.isFresh && latest?.externalId && latest.agentId === agent.id ? latest : null
+      const handoffContext = !project.isFresh && previous === null ? this.buildOrchestratorHandoff(project) : null
       project.told = project.news.splice(0)
+      for (const delegation of project.delegations.values()) {
+        delegation.isHeard = delegation.state === 'done'
+      }
+
       await this.board.launch(this.db.findCard(project.cardId)!, agent, project.told.join('\n\n'), previous, {
         writable: [], canBuild: this.canBuild(project), orchestratorTools: TOOLS,
-        context: [...(previous ? [] : [INSTRUCTIONS]), this.describeState(project, quotas)].join('\n\n')
+        // A build runs what the agents of all tasks wrote.
+        isRemote: project.isRemote || [...project.tasks.values()].some((x) => x.isRemote),
+        context: [...(previous ? [] : [INSTRUCTIONS]), ...(handoffContext ? [handoffContext] : []), this.describeState(project, quotas)].join('\n\n')
       })
       project.isFresh = false
     } catch (error) {
@@ -579,26 +837,42 @@ export class Orchestrator implements OrchestratorTools {
   }
 
   // Only when nobody is in the middle of a change. Until the turn ends, nobody starts one either.
-  private canBuild({ cardId, tasks }: Project): boolean {
-    const all = [...tasks.values()]
-    const folder = this.board.getFolder(this.db.findCard(cardId)!)
-    return folder !== null && !all.some((x) => ACTIVE.includes(x.state))
+  private canBuild(project: Project): boolean {
+    const all = [...project.tasks.values()]
+    const folder = this.board.getFolder(this.db.findCard(project.cardId)!)
+    return folder !== null && !all.some((x) => ACTIVE.includes(x.state)) && !hasOpenDelegations(project)
       && all.some((x) => x.state === 'done' && x.writable?.length !== 0) && this.runner.isFree(folder, null)
   }
 
-  private describeState({ tasks }: Project, quotas?: Awaited<ReturnType<AgentRunner['readQuotas']>>): string {
+  private describeState(project: Project, quotas?: Awaited<ReturnType<AgentRunner['readQuotas']>>): string {
+    const { listId, tasks, delegations } = project
     const agents = this.options.list.map((x) => {
       const efforts = this.board.getEfforts(x.id)
+      const providerLabel = x.quotaGroup
+        ? `${this.options.providers[x.provider].name}, quota: ${this.getQuotaLabel(x.provider, x.quotaGroup)}`
+        : this.options.providers[x.provider].name
       return [
-        `- ${x.id}: ${x.name} (${this.options.providers[x.provider].name}). ${x.description ?? ''}`,
+        `- ${x.id}: ${x.name} (${providerLabel}). ${x.description ?? ''}`,
         ...(efforts.length > 0 ? [`Effort: ${efforts.join(', ')}.`] : []),
         ...(x.needsReason ? ['Needs a reason.'] : [])
       ].join(' ')
     })
-    const limits = Object.entries(quotas ?? {}).map(([name, windows]) =>
+    const limits = Object.entries(quotas ?? this.runner.getQuotas()).map(([name, windows]) =>
       `- ${name}: ${windows.map((x) => `${x.name} ${Math.round(100 - x.utilization * 100)}% left${x.resets ? ` (starts again: ${x.resets})` : ''}`).join(', ') || 'unknown'}`)
+    const delegated = [...delegations.values()].map((x) => {
+      const card = this.db.findCard(x.toCardId)
+      return `- #${x.toCardId} "${card?.title ?? ''}" in "${this.getListName(x.toListId)}" (for #${x.fromCardId}): ${x.state}`
+    })
+    const others = this.getOtherProjects(listId).map((x) => `- ${x.name}`)
+    // Reading is open for every agent, so only the rest matters for the plan.
+    const always = this.board.getAlways(listId).filter((x) => x.action !== 'read').map((x) => `- ${describePermission(x)}`)
     return [
       `Tasks:\n${[...tasks.values()].map((x) => this.describeTask(tasks, x)).join('\n')}`,
+      ...(always.length > 0
+        ? [`The user always allows this in this project, but only for an agent with access "project":\n${always.join('\n')}`]
+        : []),
+      ...(delegated.length > 0 ? [`Delegated tasks:\n${delegated.join('\n')}`] : []),
+      ...(others.length > 0 ? [`Other projects:\n${others.join('\n')}`] : []),
       `Agents:\n${agents.join('\n')}`,
       ...(limits.length > 0 ? [`Quota:\n${limits.join('\n')}`] : [])
     ].join('\n\n')
@@ -606,14 +880,16 @@ export class Orchestrator implements OrchestratorTools {
 
   private describeTask(tasks: Map<number, Task>, task: Task): string {
     const card = this.db.findCard(task.cardId)!
+    const origin = task.delegatedFrom ? `, delegated from "${this.getListName(task.delegatedFrom.listId)}" #${task.delegatedFrom.cardId}` : ''
     if (task.state === 'new') {
-      return `- #${card.id} (new):\n<task>\n${this.board.describeTask(card, task.note)}\n</task>`
+      const files = card.attachments.length > 0 ? `\nAttachments: ${card.attachments.map((x) => x.name).join(', ')}` : ''
+      return `- #${card.id} (new${origin}):\n<task>\n${this.board.describeTask(card, task.note)}${files}\n</task>`
     }
 
     const files = task.writable === null ? 'the whole project' : task.writable.join(', ') || 'nothing'
     const blockers = getBlockers(tasks, task).map((x) => `#${x}`).join(', ')
     const steps = task.state === 'running' ? this.getWork(card.id).slice(-3).map(describeStep).join('; ') : ''
-    return `- #${card.id} "${card.title}": ${task.state}${blockers && ` for ${blockers}`}, ${task.agent?.name}, may change: ${files}${steps && `. Latest steps: ${steps}`}`
+    return `- #${card.id} "${card.title}"${origin ? ` (${origin.slice(2)})` : ''}: ${task.state}${blockers && ` for ${blockers}`}, ${task.agent?.name ?? 'no agent, only delegated'}, may change: ${files}${steps && `. Latest steps: ${steps}`}`
   }
 
   private readTask(task: Task): string {
@@ -637,19 +913,194 @@ export class Orchestrator implements OrchestratorTools {
       this.publish({ type: 'card', card: this.db.findCard(cardId)! })
     }
 
-    const project: Project = { listId, cardId, tasks: new Map(), news: [], told: [], isBusy: false, isFresh }
+    const baseSessionId = isFresh ? (this.db.getLatestSession(cardId)?.id ?? 0) : null
+    const project: Project = {
+      listId, cardId, tasks: new Map(), delegations: new Map(), news: [], told: [], isBusy: false, isFresh,
+      baseSessionId, isHandingOff: false, isRemote: false
+    }
     this.projects.set(listId, project)
     return project
   }
 
-  // Closes the conversation when nothing is left to do. A failed task keeps it open, so the user can answer.
+  private buildOrchestratorHandoff(project: Project): string | null {
+    const history = this.db.getHistory(project.cardId)
+    const relevant = project.baseSessionId !== null
+      ? history.filter((x) => x.session.id > project.baseSessionId!)
+      : history
+    const hasWork = relevant.some((h) => h.steps.some((s) => s.kind === 'text' || s.kind === 'tool' || s.kind === 'agent'))
+    return hasWork ? buildHandoffContext(relevant, undefined, ORCHESTRATOR_HANDOFF_NOTE) : null
+  }
+
+  // Closes the conversation when nothing is left to do. A failed task, an open delegation, or unprocessed news keeps it open.
   private settle(project: Project): void {
-    if (!project.isBusy && ![...project.tasks.values()].some((x) => ACTIVE.includes(x.state) || x.state === 'failed')
-      && this.projects.get(project.listId) === project) {
+    if (!project.isBusy && project.news.length === 0
+      && ![...project.tasks.values()].some((x) => ACTIVE.includes(x.state) || x.state === 'failed')
+      && !hasOpenDelegations(project) && this.projects.get(project.listId) === project) {
       this.projects.delete(project.listId)
     }
 
     this.publishAll()
+  }
+
+  private syncDelegationsForTarget(target: Project): void {
+    for (const task of target.tasks.values()) {
+      if (!task.delegatedFrom) {
+        continue
+      }
+
+      const sender = this.projects.get(task.delegatedFrom.listId)
+      const delegation = sender?.delegations.get(task.cardId)
+      if (!sender || !delegation || delegation.state === 'done' || delegation.state === 'stopped') {
+        continue
+      }
+
+      if (task.state === 'running' || task.state === 'waiting') {
+        delegation.state = 'running'
+      } else if (task.state === 'done') {
+        this.notifySender(sender, delegation, 'done', target.cardId)
+      } else if (task.state === 'stopped') {
+        this.notifySender(sender, delegation, 'stopped', target.cardId, 'stopped by the user')
+      } else if (task.state === 'new') {
+        this.notifySender(sender, delegation, 'waiting', target.cardId)
+      } else {
+        const hasDecisions = (this.db.findCard(task.cardId)?.decisions.length ?? 0) > 0
+        this.notifySender(sender, delegation, hasDecisions ? 'waiting' : 'failed', target.cardId)
+      }
+    }
+  }
+
+  private reportTargetOrchestratorFailure(target: Project, error: string): void {
+    for (const task of target.tasks.values()) {
+      if (!task.delegatedFrom) {
+        continue
+      }
+
+      const sender = this.projects.get(task.delegatedFrom.listId)
+      const delegation = sender?.delegations.get(task.cardId)
+      if (sender && delegation && OPEN_DELEGATION.includes(delegation.state)) {
+        this.notifySender(sender, delegation, 'failed', target.cardId, error)
+      }
+    }
+  }
+
+  private notifyDelegationStopped(task: Task, reason: string): void {
+    if (!task.delegatedFrom) {
+      return
+    }
+
+    const sender = this.projects.get(task.delegatedFrom.listId)
+    const delegation = sender?.delegations.get(task.cardId)
+    if (sender && delegation && delegation.state !== 'done' && delegation.state !== 'stopped') {
+      this.notifySender(sender, delegation, 'stopped', undefined, reason)
+    }
+  }
+
+  private markDelegationRunning(task: Task): void {
+    if (!task.delegatedFrom) {
+      return
+    }
+
+    const delegation = this.projects.get(task.delegatedFrom.listId)?.delegations.get(task.cardId)
+    if (delegation && delegation.state !== 'done' && delegation.state !== 'stopped') {
+      delegation.state = 'running'
+      delegation.reportedState = null
+    }
+  }
+
+  private notifySender(
+    sender: Project, delegation: Delegation, nextState: DelegationState, targetOrchestratorCardId?: number, reason?: string
+  ): void {
+    delegation.state = nextState
+    if (delegation.reportedState === nextState) {
+      this.publishAll()
+      return
+    }
+
+    delegation.reportedState = nextState
+    const targetName = this.getListName(delegation.toListId)
+    const id = delegation.toCardId
+    const result = nextState === 'stopped' ? '' : `\n${this.describeDelegatedResult(id, targetOrchestratorCardId)}`
+    const headline = nextState === 'done'
+      ? `Delegated task #${id} in "${targetName}" has finished.${describeRest(sender, delegation.fromCardId)}`
+      : nextState === 'waiting'
+        ? `Delegated task #${id} in "${targetName}" is waiting for the user.${reason ? ` (${reason})` : ''}`
+        : nextState === 'failed'
+          ? `Delegated task #${id} in "${targetName}" failed${reason ? `: ${reason}` : ''}.`
+          : `Delegated task #${id} in "${targetName}" was ${reason ?? 'stopped'}.`
+    sender.news.push(headline + result)
+    this.publishAll()
+    this.wakeLater(sender)
+  }
+
+  private describeDelegatedResult(taskCardId: number, targetOrchestratorCardId?: number): string {
+    const taskAnswer = this.getSteps(taskCardId).findLast((x) => x.kind === 'text' && x.parentKey === null)?.body
+    if (taskAnswer) {
+      return `Last answer of the agent:\n<answer>\n${shortenAnswer(taskAnswer)}\n</answer>`
+    }
+
+    if (targetOrchestratorCardId !== undefined) {
+      const bossAnswer = this.getSteps(targetOrchestratorCardId).findLast((x) => x.kind === 'text' && x.parentKey === null)?.body
+      if (bossAnswer) {
+        return `Last message from the orchestrator:\n<answer>\n${shortenAnswer(bossAnswer)}\n</answer>`
+      }
+    }
+
+    return 'The agent gave no answer.'
+  }
+
+  private async cancelDelegatedTask(targetListId: number, targetCardId: number): Promise<void> {
+    const target = this.projects.get(targetListId)
+    if (!target || !target.tasks.has(targetCardId)) {
+      return
+    }
+
+    target.tasks.delete(targetCardId)
+    if (target.tasks.size === 0 && !hasOpenDelegations(target)) {
+      this.projects.delete(targetListId)
+      this.publishAll()
+      const cards = [target.cardId, targetCardId].filter((x) => this.runner.isRunning(x))
+      await Promise.all(cards.map((x) => this.runner.stop(x)))
+      this.advance()
+      return
+    }
+
+    if (this.runner.isRunning(targetCardId)) {
+      await this.runner.stop(targetCardId)
+    }
+
+    target.news.push(`Delegated task #${targetCardId} was cancelled by the sender.`)
+    this.publishAll()
+    this.advance()
+    this.wakeLater(target)
+  }
+
+  // Whether active delegations from "fromListId" already lead to "targetListId", which would form a loop.
+  private reaches(fromListId: number, targetListId: number, seen = new Set<number>()): boolean {
+    if (fromListId === targetListId) {
+      return true
+    }
+
+    if (seen.has(fromListId)) {
+      return false
+    }
+
+    seen.add(fromListId)
+    const project = this.projects.get(fromListId)
+    if (!project) {
+      return false
+    }
+
+    return [...project.delegations.values()]
+      .filter((x) => OPEN_DELEGATION.includes(x.state))
+      .some((x) => this.reaches(x.toListId, targetListId, seen))
+  }
+
+  private getOtherProjects(ownListId: number): { id: number; name: string }[] {
+    return this.db.getLists().filter((x) => x.id !== ownListId && this.board.getListFolder(x.id) !== null)
+  }
+
+  private getListName(listId: number): string {
+    return this.db.getLists().find((x) => x.id === listId)?.name ?? `#${listId}`
   }
 
   private findProject(cardId: number): Project | undefined {
@@ -668,6 +1119,44 @@ export class Orchestrator implements OrchestratorTools {
 
 function describeNew(cardId: number): string {
   return `New task: #${cardId}.`
+}
+
+function hasOpenDelegations(project: Project): boolean {
+  return [...project.delegations.values()].some((x) => OPEN_DELEGATION.includes(x.state))
+}
+
+// A task that was only delegated has no agent whose end would finish it. Without this it stays new, which keeps the
+// orchestrator open as if it waited for the user.
+function finishDelegated({ tasks, delegations }: Project): void {
+  for (const task of tasks.values()) {
+    const own = [...delegations.values()].filter((x) => x.fromCardId === task.cardId && !x.isReplaced)
+    if (task.state === 'new' && own.length > 0 && own.every((x) => x.state === 'done' && x.isHeard)) {
+      // It changed nothing here, so it is no reason to build or test.
+      Object.assign(task, { state: 'done', writable: [] } satisfies Partial<Task>)
+    }
+  }
+}
+
+function replaceEnded({ delegations }: Project, cardId: number, states: DelegationState[]): void {
+  for (const delegation of delegations.values()) {
+    delegation.isReplaced ||= delegation.fromCardId === cardId && states.includes(delegation.state)
+  }
+}
+
+// Tells the orchestrator what happens to the task when it does nothing, once no other delegation of it is left.
+function describeRest({ tasks, delegations }: Project, cardId: number): string {
+  const own = [...delegations.values()].filter((x) => x.fromCardId === cardId && !x.isReplaced)
+  return tasks.get(cardId)?.state === 'new' && own.every((x) => x.state === 'done')
+    ? ` Task #${cardId} counts as done when you end this turn. If a part of it is left to do in this project, call assign_task for it now.`
+    : ''
+}
+
+// The start says what was done and the end what is open, so the middle is left out.
+function shortenAnswer(answer: string): string {
+  const half = MAX_ANSWER_LENGTH / 2
+  return answer.length <= MAX_ANSWER_LENGTH
+    ? answer
+    : `${answer.slice(0, half)}\n[... ${answer.length - MAX_ANSWER_LENGTH} characters left out ...]\n${answer.slice(-half)}`
 }
 
 // Tasks that have to be done first. A failed one still counts, until the orchestrator decides.
@@ -689,15 +1178,6 @@ function readPaths(folder: string, files: unknown[]): string[] {
   }
 
   return paths
-}
-
-// The path may not exist yet, but a link on the way must not lead out of the project.
-function resolveLinks(path: string): string {
-  try {
-    return realpathSync(path)
-  } catch {
-    return dirname(path) === path ? path : join(resolveLinks(dirname(path)), path.slice(dirname(path).length))
-  }
 }
 
 function describeStep({ kind, state, title, body }: StepView): string {

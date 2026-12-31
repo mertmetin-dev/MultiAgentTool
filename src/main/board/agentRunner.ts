@@ -15,6 +15,7 @@ import type { Connections } from './connections'
 import { type Database, type SessionRow, toSessionView } from './database'
 import { killTree, readLines, readText } from './processes'
 import type { Preface } from './projectContexts'
+import { extractStepImages, toStepImageViews } from './stepImages'
 
 const MAX_TEXT_LENGTH = 20_000
 const MAX_ERROR_LENGTH = 2_000
@@ -74,11 +75,31 @@ export class AgentRunner {
     return !overlaps(toClaims(folder, writable), [...this.runs.values()].flatMap((x) => x.claims))
   }
 
-  // By the name of the provider. Providers without an answer are missing.
+  // By the display name of the provider or quota group. Providers without an answer are missing.
   async readQuotas(): Promise<Record<string, QuotaWindow[]>> {
     const used = new Set(this.options.list.map((x) => x.provider))
     await Promise.all([...used].map((x) => this.refreshQuota(x)))
-    return Object.fromEntries([...this.quotas].map(([name, { windows }]) => [this.options.providers[name].name, windows]))
+    return this.getQuotas()
+  }
+
+  // What is currently known about every provider and quota group, without running a command.
+  getQuotas(): Record<string, QuotaWindow[]> {
+    const result: Record<string, QuotaWindow[]> = {}
+    for (const [providerName, { windows }] of this.quotas) {
+      const provider = this.options.providers[providerName]
+      const defaults = windows.filter((x) => x.group === undefined)
+      const groups = [...new Set(windows.map((x) => x.group).filter((x): x is string => x !== undefined))]
+      if (defaults.length > 0 || groups.length === 0) {
+        result[provider.name] = defaults
+      }
+
+      for (const group of groups) {
+        const label = provider.quotaGroups?.[group] ?? `${provider.name} (${group})`
+        result[label] = windows.filter((x) => x.group === group)
+      }
+    }
+
+    return result
   }
 
   // Resolves when the quota of the provider has been read again. Null when there is nothing to wait for.
@@ -102,10 +123,15 @@ export class AgentRunner {
     }
   }
 
-  // The window with the least left. Null when the quota can not be read.
-  getFullestWindow(providerName: string): QuotaWindow | null {
+  // The window with the least left in the given quota group. Null when the quota can not be read.
+  getFullestWindow(providerName: string, group?: string): QuotaWindow | null {
     const known = this.quotas.get(providerName)
-    return known?.isKnown ? known.windows.reduce((a, b) => (b.utilization > a.utilization ? b : a), known.windows[0]) ?? null : null
+    if (!known?.isKnown) {
+      return null
+    }
+
+    const windows = known.windows.filter((x) => x.group === group)
+    return windows.reduce<QuotaWindow | undefined>((a, b) => (!a || b.utilization > a.utilization ? b : a), undefined) ?? null
   }
 
   // Sends the prompt to the agent. Continues the given session, or starts a new one when it is null.
@@ -129,7 +155,7 @@ export class AgentRunner {
     try {
       this.folders.writeSetupFiles(card.id, provider.getSetupFiles?.(request) ?? {})
       run.process = await startProcess(provider, this.options.providers[agent.provider], request, folder)
-      const session = this.saveStart(card.id, agent, folder, prompt, previous, preface)
+      const session = this.saveStart(card.id, agent, folder, prompt, previous, preface, access.agentsAccess ?? null)
       void this.follow(run, run.process, session, agent.provider, provider, request)
       if (run.stopRequested) {
         killTree(run.process)
@@ -170,7 +196,8 @@ export class AgentRunner {
   }
 
   private reserve(
-    { id: cardId, listId, orchestrates }: CardView, folder: string, { writable, canBuild, orchestratorTools, readable }: AgentAccess, isOrchestrated: boolean
+    { id: cardId, listId, orchestrates }: CardView, folder: string,
+    { writable, canBuild, orchestratorTools, readable, agentsAccess }: AgentAccess, isOrchestrated: boolean
   ): Run {
     if (this.isBlocked) {
       throw new BoardError('updating')
@@ -193,7 +220,8 @@ export class AgentRunner {
     const run: Run = {
       claims: toClaims(folder, claimed), isOrchestrated,
       tools: this.tools.grant({
-        cardId, listId: listId ?? orchestrates, isOrchestrator: orchestratorTools.length > 0, canAsk: canAsk({ writable, orchestratorTools, readable })
+        cardId, listId: listId ?? orchestrates, isOrchestrator: orchestratorTools.length > 0,
+        canAsk: canAsk({ writable, orchestratorTools, readable, agentsAccess })
       }),
       stopRequested: false, completion: Promise.withResolvers()
     }
@@ -212,9 +240,10 @@ export class AgentRunner {
 
   // Only the source of the project notes is stored. The notes are long, and their files hold them.
   private saveStart(
-    cardId: number, agent: AgentDefinition, folder: string, prompt: string, previous: SessionRow | null, preface: Preface | null
+    cardId: number, agent: AgentDefinition, folder: string, prompt: string, previous: SessionRow | null, preface: Preface | null,
+    agentsAccess: AgentAccess['agentsAccess'] = null
   ): SessionRow {
-    const session = previous ?? this.db.addSession(cardId, agent.id, agent.name, folder)
+    const session = previous ?? this.db.addSession(cardId, agent.id, agent.name, folder, agentsAccess ?? null)
     Object.assign(session, { state: 'running', error: null, endedAt: null } satisfies Partial<SessionRow>)
     this.saveSession(session)
     this.saveStep({
@@ -311,9 +340,10 @@ export class AgentRunner {
   private saveQuota(providerName: string, windows: QuotaWindow[]): void {
     const known = this.quotas.get(providerName)
     const readAt = new Date().toISOString()
-    const merged = new Map([...(known?.windows ?? []), ...windows.map((x) => ({ ...x, readAt }))].map((x) => [x.name, x]))
+    const key = (x: QuotaWindow) => `${x.group ?? ''}:${x.name}`
+    const merged = new Map([...(known?.windows ?? []), ...windows.map((x) => ({ ...x, readAt }))].map((x) => [key(x), x]))
     this.quotas.set(providerName, {
-      windows: [...merged.values()].map((x) => ({ ...known?.windows.find((y) => y.name === x.name), ...x })),
+      windows: [...merged.values()].map((x) => ({ ...known?.windows.find((y) => key(y) === key(x)), ...x })),
       checkedAt: known?.checkedAt ?? 0,
       isKnown: windows.length > 0 || (known?.isKnown ?? false)
     })
@@ -359,7 +389,7 @@ export class AgentRunner {
           step.title = update.title ?? step.title
           step.body = shorten(update.body ?? step.body + (update.appendBody ?? ''))
           step.output = shorten(update.output ?? step.output)
-          this.saveStep(step)
+          this.saveStep(step, session.folder)
         }
         break
       }
@@ -370,7 +400,7 @@ export class AgentRunner {
     for (const step of steps.values()) {
       if (step.state === 'running') {
         step.state = 'failed'
-        this.saveStep(step)
+        this.saveStep(step, session.folder)
       }
     }
 
@@ -385,9 +415,12 @@ export class AgentRunner {
     this.publish({ type: 'session', session: toSessionView(session) })
   }
 
-  private saveStep(step: StepView): void {
+  private saveStep(step: StepView, folder: string | null = null): void {
     this.db.saveStep(step)
-    this.publish({ type: 'step', step: { ...step } })
+    const images = step.kind === 'text' && step.state !== 'running'
+      ? toStepImageViews(extractStepImages(step.body, folder))
+      : []
+    this.publish({ type: 'step', step: images.length > 0 ? { ...step, images } : { ...step } })
   }
 }
 

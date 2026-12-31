@@ -1,9 +1,10 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import type {
-  CardInput, CardView, ConnectionProposal, Decision, Effort, ListColor, PermissionRequest, SessionHistory, SessionState, SessionView, StepView
+  AgentsAccess, AttachmentView, CardInput, CardView, ConnectionProposal, Decision, Effort, ListColor, PermissionRequest, SessionHistory,
+  SessionState, SessionView, StepView
 } from '../../shared/types'
 
-const SCHEMA_VERSION = 11
+const SCHEMA_VERSION = 15
 
 const CARD_FIELDS = 'id, title, description, folder, listId, position, orchestrates, doneAt, archivedAt'
 
@@ -54,6 +55,31 @@ const UPGRADE_FROM_9 = 'ALTER TABLE decisions ADD COLUMN permission TEXT;'
 // Optional color name for a list. Null stands for the default look.
 const UPGRADE_FROM_10 = 'ALTER TABLE lists ADD COLUMN color TEXT;'
 
+// 1 when the list is not shown on the board. Nothing else changes for it.
+const UPGRADE_FROM_11 = 'ALTER TABLE lists ADD COLUMN isHidden INTEGER NOT NULL DEFAULT 0;'
+
+const UPGRADE_FROM_12 = `
+  CREATE TABLE IF NOT EXISTS attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cardId INTEGER NOT NULL REFERENCES cards (id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    storedName TEXT NOT NULL,
+    mimeType TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    isImage INTEGER NOT NULL DEFAULT 0,
+    textName TEXT,
+    createdAt TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS attachmentsByCard ON attachments (cardId);
+`
+
+// Elevated access mode chosen in the desktop UI for a session in the main folder ('agentsFiles' or 'agentsFull').
+// Null for every other session.
+const UPGRADE_FROM_13 = 'ALTER TABLE sessions ADD COLUMN access TEXT;'
+
+// 1 when the latest message of the session came from the phone, which limits what its agent may run.
+const UPGRADE_FROM_14 = 'ALTER TABLE sessions ADD COLUMN isRemote INTEGER NOT NULL DEFAULT 0;'
+
 const SCHEMA = `
   CREATE TABLE lists (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -101,6 +127,10 @@ const SCHEMA = `
   ${UPGRADE_FROM_8}
   ${UPGRADE_FROM_9}
   ${UPGRADE_FROM_10}
+  ${UPGRADE_FROM_11}
+  ${UPGRADE_FROM_12}
+  ${UPGRADE_FROM_13}
+  ${UPGRADE_FROM_14}
 `
 
 // Version 1 required a list for every card. SQLite can only change that by copying the table.
@@ -127,16 +157,25 @@ const UPGRADE_FROM_3 = `
 // The step at index 0 upgrades version 1, and so on.
 const UPGRADES = [
   UPGRADE_FROM_1, UPGRADE_FROM_2, UPGRADE_FROM_3, DECISIONS, UPGRADE_FROM_5, UPGRADE_FROM_6, UPGRADE_FROM_7, UPGRADE_FROM_8, UPGRADE_FROM_9,
-  UPGRADE_FROM_10
+  UPGRADE_FROM_10, UPGRADE_FROM_11, UPGRADE_FROM_12, UPGRADE_FROM_13, UPGRADE_FROM_14
 ]
 
 export interface SessionRow extends Omit<SessionView, 'canContinue'> {
   externalId: string | null
   folder: string | null
   effort: Effort | null
+  access: AgentsAccess | null
+  // 0 or 1, see setSessionRemote.
+  isRemote: number
 }
 
-type CardRow = Omit<CardView, 'session' | 'decisions'>
+type CardRow = Omit<CardView, 'session' | 'decisions' | 'attachments'>
+
+export interface AttachmentRow extends AttachmentView {
+  storedName: string
+  // Plain text conversion stored alongside the file (for .doc/.docx/.rtf).
+  textName: string | null
+}
 
 export interface DecisionRow extends Decision {
   sessionId: number
@@ -150,6 +189,7 @@ export interface ListRow {
   id: number
   name: string
   color: ListColor | null
+  isHidden: boolean
 }
 
 export class Database {
@@ -186,7 +226,8 @@ export class Database {
   }
 
   getLists(): ListRow[] {
-    return this.all<ListRow>('SELECT id, name, color FROM lists ORDER BY position')
+    return this.all<ListRow>('SELECT id, name, color, isHidden FROM lists ORDER BY position')
+      .map((x) => ({ ...x, isHidden: Boolean(x.isHidden) }))
   }
 
   addList(name: string): number {
@@ -199,6 +240,10 @@ export class Database {
 
   setListColor(id: number, color: ListColor | null): void {
     this.run('UPDATE lists SET color = ? WHERE id = ?', color, id)
+  }
+
+  setListHidden(id: number, isHidden: boolean): void {
+    this.run('UPDATE lists SET isHidden = ? WHERE id = ?', isHidden ? 1 : 0, id)
   }
 
   removeList(id: number): void {
@@ -283,23 +328,39 @@ export class Database {
     return this.all<SessionRow>('SELECT * FROM sessions WHERE cardId = ? ORDER BY id DESC LIMIT 1', cardId)[0]
   }
 
+  findSession(id: number): SessionRow | undefined {
+    return this.all<SessionRow>('SELECT * FROM sessions WHERE id = ?', id)[0]
+  }
+
+  // Its steps and decisions go with it.
+  removeSession(id: number): void {
+    this.run('DELETE FROM sessions WHERE id = ?', id)
+  }
+
   getHistory(cardId: number): SessionHistory[] {
-    return this.all<SessionRow>('SELECT * FROM sessions WHERE cardId = ? ORDER BY id', cardId).map((session) => ({
+    return this.getHistoryWithFolders(cardId).map(({ session, steps }) => ({
       session: toSessionView(session),
+      steps
+    }))
+  }
+
+  getHistoryWithFolders(cardId: number): { session: SessionRow; steps: StepView[] }[] {
+    return this.all<SessionRow>('SELECT * FROM sessions WHERE cardId = ? ORDER BY id', cardId).map((session) => ({
+      session,
       steps: this.all<Omit<StepView, 'cardId'>>(
         `SELECT sessionId, key, parentKey, kind, state, title, body, output
          FROM steps WHERE sessionId = ? ORDER BY id`, session.id).map((x) => ({ ...x, cardId }))
     }))
   }
 
-  addSession(cardId: number, agentId: string, agentName: string, folder: string): SessionRow {
+  addSession(cardId: number, agentId: string, agentName: string, folder: string, access: AgentsAccess | null = null): SessionRow {
     const session: Omit<SessionRow, 'id'> = {
       cardId, agentId, agentName, externalId: null, folder, state: 'running', error: null,
-      startedAt: now(), endedAt: null, inputTokens: 0, outputTokens: 0, effort: null
+      startedAt: now(), endedAt: null, inputTokens: 0, outputTokens: 0, effort: null, access, isRemote: 0
     }
     const id = this.run(
-      'INSERT INTO sessions (cardId, agentId, agentName, folder, state, startedAt) VALUES (?, ?, ?, ?, ?, ?)',
-      cardId, agentId, agentName, folder, session.state, session.startedAt)
+      'INSERT INTO sessions (cardId, agentId, agentName, folder, state, startedAt, access) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      cardId, agentId, agentName, folder, session.state, session.startedAt, access)
     return { ...session, id }
   }
 
@@ -314,6 +375,15 @@ export class Database {
     this.run('UPDATE sessions SET effort = ? WHERE id = ?', effort, id)
   }
 
+  setSessionRemote(id: number, isRemote: boolean): void {
+    this.run('UPDATE sessions SET isRemote = ? WHERE id = ?', isRemote ? 1 : 0, id)
+  }
+
+  // Whether the card is in a list or is the orchestrator of one. Cheap, because it is asked for every event.
+  isProjectCard(id: number): boolean {
+    return this.all('SELECT 1 FROM cards WHERE id = ? AND (listId IS NOT NULL OR orchestrates IS NOT NULL)', id).length > 0
+  }
+
   saveStep(step: StepView): void {
     this.run(
       `INSERT INTO steps (sessionId, key, parentKey, kind, state, title, body, output, createdAt)
@@ -325,10 +395,17 @@ export class Database {
 
   addDecision(
     sessionId: number, project: string, text: string, connection: ConnectionProposal | null, permission: PermissionRequest | null = null
-  ): void {
+  ): number {
     const state: DecisionRow['state'] = 'waiting'
-    this.run('INSERT INTO decisions (sessionId, project, text, connection, permission, state, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    return this.run('INSERT INTO decisions (sessionId, project, text, connection, permission, state, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?)',
       sessionId, project, text, connection && JSON.stringify(connection), permission && JSON.stringify(permission), state, now())
+  }
+
+  // Stores a permission carried over from an earlier session as already approved and known to the agent.
+  addApprovedRequest(sessionId: number, project: string, permission: PermissionRequest): number {
+    return this.run(
+      'INSERT INTO decisions (sessionId, project, text, connection, permission, state, isReported, createdAt) VALUES (?, ?, ?, ?, ?, ?, 1, ?)',
+      sessionId, project, '', null, JSON.stringify(permission), 'approved', now())
   }
 
   // Everything the agent of the session asked to have opened, in any state.
@@ -372,6 +449,47 @@ export class Database {
     decisions.forEach((x) => this.run('UPDATE decisions SET isReported = 1 WHERE id = ?', x.id))
   }
 
+  getAttachments(cardId: number): AttachmentView[] {
+    return this.getAttachmentRows(cardId).map(toAttachmentView)
+  }
+
+  getAttachmentRows(cardId: number): AttachmentRow[] {
+    return this.all<Omit<AttachmentRow, 'isImage'> & { isImage: number }>(
+      'SELECT id, cardId, name, storedName, mimeType, size, isImage, textName, createdAt FROM attachments WHERE cardId = ? ORDER BY id',
+      cardId
+    ).map((x) => ({ ...x, isImage: Boolean(x.isImage) }))
+  }
+
+  findAttachment(id: number): AttachmentRow | undefined {
+    const row = this.all<Omit<AttachmentRow, 'isImage'> & { isImage: number }>(
+      'SELECT id, cardId, name, storedName, mimeType, size, isImage, textName, createdAt FROM attachments WHERE id = ?',
+      id
+    )[0]
+    return row && { ...row, isImage: Boolean(row.isImage) }
+  }
+
+  addAttachment(
+    cardId: number,
+    attachment: { name: string; storedName: string; mimeType: string; size: number; isImage: boolean; textName: string | null }
+  ): AttachmentRow {
+    const createdAt = now()
+    const id = this.run(
+      `INSERT INTO attachments (cardId, name, storedName, mimeType, size, isImage, textName, createdAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      cardId, attachment.name, attachment.storedName, attachment.mimeType, attachment.size,
+      attachment.isImage ? 1 : 0, attachment.textName, createdAt
+    )
+    return { id, cardId, ...attachment, createdAt }
+  }
+
+  setAttachmentTextName(id: number, textName: string | null): void {
+    this.run('UPDATE attachments SET textName = ? WHERE id = ?', textName, id)
+  }
+
+  removeAttachment(id: number): void {
+    this.run('DELETE FROM attachments WHERE id = ?', id)
+  }
+
   // Nothing can still be running when the app starts, so close what an earlier crash left open.
   closeInterrupted(): void {
     const stopped: SessionState = 'stopped'
@@ -381,7 +499,12 @@ export class Database {
 
   private toCardView(card: CardRow): CardView {
     const session = this.getLatestSession(card.id)
-    return { ...card, session: session ? toSessionView(session) : null, decisions: this.getWaitingDecisions(card.id) }
+    return {
+      ...card,
+      session: session ? toSessionView(session) : null,
+      decisions: this.getWaitingDecisions(card.id),
+      attachments: this.getAttachments(card.id)
+    }
   }
 
   private getDecisions<T extends Decision>(sql: string, id: number): T[] {
@@ -399,8 +522,14 @@ export class Database {
   }
 }
 
-export function toSessionView({ externalId, folder: _, effort: __, ...session }: SessionRow): SessionView {
+export function toSessionView(
+  { externalId, folder: _, effort: __, access: ___, isRemote: ____, ...session }: SessionRow
+): SessionView {
   return { ...session, canContinue: externalId !== null }
+}
+
+export function toAttachmentView({ storedName: _, textName: __, ...attachment }: AttachmentRow): AttachmentView {
+  return attachment
 }
 
 function now(): string {

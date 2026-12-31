@@ -10,6 +10,7 @@ import type { AgentOptions } from '../src/main/agents/options'
 import { AgentRunner } from '../src/main/board/agentRunner'
 import { AppearanceStore } from '../src/main/board/appearanceStore'
 import { AppFolders } from '../src/main/board/appFolders'
+import { AttachmentStore } from '../src/main/board/attachments'
 import { BoardService } from '../src/main/board/boardService'
 import { BoardTools, type ToolAccess } from '../src/main/board/boardTools'
 import { Connections } from '../src/main/board/connections'
@@ -34,9 +35,11 @@ let board: BoardService
 let tools: BoardTools
 let connections: Connections
 let events: BoardEvent[]
+let remoteBuilds: boolean
 
 beforeEach(async () => {
   events = []
+  remoteBuilds = false
   root = realpathSync(mkdtempSync(join(tmpdir(), 'multiagenttool-')))
 
   // The quick agent saves its prompt and arguments next to the scripts.
@@ -46,19 +49,27 @@ beforeEach(async () => {
   const broken = writeScript('broken', "echo 'not signed in' >&2\nexit 3")
   const where = writeScript('where', `pwd > '${root}/folder.txt'\necho "$@" > '${root}/arguments.txt'\n${ANSWER}`)
   // The metered agents answer a separate call for the quota, which has to close its input.
-  const usage = '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}]}}}'
-  // With the file "low", only a twentieth is left.
-  const low = usage.replace('0.75', '0.05')
   const metered = writeScript('metered',
-    `if [ "$2" = /usage ]; then\ncat > /dev/null\nif [ -e '${root}/low' ]; then echo '${low}'; else echo '${usage}'; fi\nelse\n${ANSWER}\nfi`)
+    `if [ "$2" = /usage ]; then\ncat > /dev/null
+g=0.75; [ -e '${root}/low' ] && g=0.05
+if [ -e '${root}/with3p' ]; then
+p=1; [ -e '${root}/low3p' ] && p=0.05
+echo '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":'"$g"'}]},{"buckets":[{"id":"3p-5h","remaining_fraction":'"$p"'}]}]}}}'
+else
+echo '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":'"$g"'}]}]}}}'
+fi\nelse\n${ANSWER}\nfi`)
   const unmetered = writeScript('unmetered', `if [ "$2" = /usage ]; then\necho x >> '${root}/calls.txt'\nexit 1\nfi\n${ANSWER}`)
   // Agents that work until the test lets them end, by the name of their card. The orchestrator also saves what it was told.
   const wait = 'for i in $(seq 500); do [ -e "$1" ] && break; sleep 0.02; done; rm -f "$1"'
   const worker = writeScript('worker', `input=$(cat)\nname=$(echo "$input" | sed -n 's/.*Task: \\([A-Z]\\).*/\\1/p' | tail -1)
 echo "$input" > '${root}/'$name.prompt\necho "$@" > '${root}/'$name.arguments\nset -- '${root}/'$name.end\n${wait}
-[ -e '${root}/fail' ] && { rm '${root}/fail'; echo broken >&2; exit 1; }\n${ANSWER}`)
+[ -e '${root}/fail' ] && { rm '${root}/fail'; echo broken >&2; exit 1; }
+if [ -e '${root}/long' ]; then cat '${root}/long'; exit; fi\n${ANSWER}`)
   const boss = writeScript('boss', `cat > '${root}/boss.prompt'\necho "$@" > '${root}/boss.arguments'\necho x >> '${root}/boss.turns'
-set -- '${root}/boss.end'\n${wait}\n${ANSWER}`)
+set -- '${root}/boss.end'\n${wait}
+[ -e '${root}/boss.fail' ] && { rm '${root}/boss.fail'; echo quota exceeded >&2; exit 1; }\n${ANSWER}`)
+  const boss2 = writeScript('boss2', `cat > '${root}/boss2.prompt'\necho "$@" > '${root}/boss2.arguments'\necho x >> '${root}/boss2.turns'
+set -- '${root}/boss2.end'\n${wait}\n${ANSWER}`)
   // With the file "stuck", it ends at a command that is not open, without an answer.
   const gemini = writeScript('gemini', `echo "$@" > '${root}/arguments.txt'
 echo '{"event":"init","conversation_id":"ag-1"}'
@@ -69,7 +80,7 @@ exit
 fi
 echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"done"}}'
 echo '{"event":"result","result":{"status":"SUCCESS"}}'`)
-  const commands = { boss, worker, quick, other: quick, gemini, where, slow, slow2: slow, slow3: slow, broken, metered, unmetered, missing: 'no-such-command-here' }
+  const commands = { boss, boss2, worker, quick, other: quick, gemini, where, slow, slow2: slow, slow3: slow, broken, metered, unmetered, missing: 'no-such-command-here' }
   const names = Object.keys(commands)
   const getProvider = (name: string) =>
     name === 'gemini' ? { ...antigravityProvider, quota: undefined }
@@ -87,16 +98,22 @@ echo '{"event":"result","result":{"status":"SUCCESS"}}'`)
     projectsFolder: 'Projects',
     codeFolders: [join(root, 'projects')],
     contextFiles: ['CLAUDE.md', 'MEMORY.md'],
-    list: names.map((x) => ({
-      id: x, name: x, provider: x, model: x === 'gemini' ? 'gemini-4-carbon-high' : 'test',
-      ...(x === 'quick' || x === 'boss' ? { efforts: ['low', 'medium', 'high', 'xhigh', 'max'] as const, defaultEffort: 'medium' as const } : {}),
-      ...(x === 'worker' ? { efforts: ['low', 'medium', 'high', 'xhigh'] as const, defaultEffort: 'medium' as const } : {}),
-      ...(x === 'gemini' ? { efforts: ['low', 'medium', 'high'] as const, defaultEffort: 'high' as const, needsReason: true } : {})
-    })),
+    list: [
+      ...names.map((x) => ({
+        id: x, name: x, provider: x, model: x === 'gemini' ? 'gemini-4-carbon-high' : 'test',
+        ...(x === 'quick' || x === 'boss' ? { efforts: ['low', 'medium', 'high', 'xhigh', 'max'] as ('low' | 'medium' | 'high' | 'xhigh' | 'max')[], defaultEffort: 'medium' as const } : {}),
+        ...(x === 'worker' ? { efforts: ['low', 'medium', 'high', 'xhigh'] as ('low' | 'medium' | 'high' | 'xhigh')[], defaultEffort: 'medium' as const } : {}),
+        ...(x === 'gemini' ? { efforts: ['low', 'medium', 'high'] as ('low' | 'medium' | 'high')[], defaultEffort: 'high' as const, needsReason: true } : {})
+      })),
+      { id: 'metered3p', name: 'metered3p', provider: 'metered', model: 'test', quotaGroup: 'claude' }
+    ],
     providers: Object.fromEntries(Object.entries(commands).map(([name, command]) => [name, {
       name, color: '#000000', folder: name === 'quick' ? 'Claude' : 'Gemini', command,
-      codeArgs: ['--code'], readArgs: ['--read'], ...(name === 'gemini' ? { codeRules: { allow: [], deny: [] } } : {}),
-      codeNote: 'Rules.', codePermissions, limits: { args: ['--limited'], builds: ['no-build'] }
+      ...(name === 'metered' ? { quotaGroups: { claude: 'metered (Claude 5.5)' } } : {}),
+      codeArgs: ['--code'], readArgs: ['--read'], fullArgs: ['--full'],
+      ...(name === 'gemini' ? { codeRules: { allow: [], deny: [] } } : {}),
+      codeNote: 'Rules.', agentsFilesNote: 'Files only.', agentsFullNote: 'Full access.',
+      codePermissions, limits: { args: ['--limited'], builds: ['no-build'] }
     }]))
   }
 
@@ -117,7 +134,7 @@ echo '{"event":"result","result":{"status":"SUCCESS"}}'`)
   board = new BoardService(
     db, runner, options, new ProjectContexts(options), connections, new PermissionStore(folders.permissions),
     new OrchestratorStore(folders.orchestrator, options), new EffortStore(folders.efforts, options),
-    new AppearanceStore(folders.appearance), (x) => events.push(x))
+    new AppearanceStore(folders.appearance), new AttachmentStore(folders, null), (x) => events.push(x), () => remoteBuilds)
   board.addList('Demo')
   board.addList('Second')
 })
@@ -364,6 +381,8 @@ test('a decision needs a project, and waits when the notes are gone', async () =
   writeNotes('Projects/Demo/CLAUDE.md', 'Rules')
   expect(board.proposeDecision(card.id, todo(), 'Keep')).toBe(true)
   const [decision] = find(card.id).decisions
+  expect(board.getRemoteApproval(decision.id)).toBe('note')
+  expect(board.getRemoteApproval(decision.id + 1)).toBe('closed')
   rmSync(join(root, 'main/Projects/Demo'), { recursive: true })
   await refused('noProject', () => board.decide(decision.id, true))
   expect(find(card.id).decisions).toHaveLength(1)
@@ -496,6 +515,8 @@ test('a proposed connection is saved only when the user approves it', async () =
 
   expect(read('data/mcp.json')).toBe(before)
   const [unity, other, changed] = find(card.id).decisions
+  // A phone can not answer these, see runRemoteOperation.
+  expect([unity, other, changed].map((x) => board.getRemoteApproval(x.id))).toEqual(['local', 'local', 'local'])
   expect([unity, other, changed].map((x) => x.connection)).toEqual([
     { name: 'Unity', server: UNITY, affects: [] },
     { name: 'Web', server: { url: web.url, headers: { Authorization: 'Bearer ${WEB_TOKEN}' }, allowedTools: ['find'] }, affects: [] },
@@ -542,7 +563,10 @@ test('a session goes on with exactly what the user allowed', async () => {
   for (const [action, target] of [
     ['command', 'rm a'], ['command', '/bin/rm a'], ['command', 'git commit -m x'], ['command', 'git -c a=b push'], ['command', 'git -C /a log'],
     ['command', 'npm ci && ls'], ['command', 'ls *'], ['command', 'echo $HOME'], ['command', ' '], ['other', 'a'],
-    ['read', 'notes.md'], ['read', '/'], ['write', dirname(process.env.HOME!)], ['write', '/tmp/../'], ['read', '/a/*']
+    ['read', 'notes.md'], ['read', '/'], ['write', dirname(process.env.HOME!)], ['write', '/tmp/../'], ['read', '/a/*'],
+    // Keys, files that run by themselves and the data of the app, also through a folder that holds them.
+    ['read', join(process.env.HOME!, '.ssh/id_rsa')], ['write', join(process.env.HOME!, '.zshrc')],
+    ['write', join(process.env.HOME!, 'Library')], ['write', join(root, 'data/permissions.json')], ['read', join(root, 'data')]
   ]) {
     expect(await ask(action, target), target).toMatchObject({ result: { isError: true } })
   }
@@ -557,6 +581,8 @@ test('a session goes on with exactly what the user allowed', async () => {
     expect(await ask(action, target)).not.toHaveProperty('result.isError')
   }
   const [install, write, make] = find(card.id).decisions
+  // A phone can not save these for good: "npm" and "make" run what files say, and the path is outside the project.
+  expect([install, write, make].map((x) => board.getRemoteApproval(x.id))).toEqual(['request', 'request', 'request'])
   expect([install, write, make].map((x) => x.permission)).toEqual([
     { action: 'command', target: 'npm install a,b' }, { action: 'write', target: '/other/y' }, { action: 'command', target: 'make' }
   ])
@@ -589,6 +615,79 @@ test('a session goes on with exactly what the user allowed', async () => {
   await waitForEnd(card.id)
   expect(read('arguments.txt')).not.toContain('npm install')
   expect(find(card.id).decisions).toEqual([])
+})
+
+test('a permission saved for a list counts for every later session of its cards', async () => {
+  const project = join(root, 'project')
+  mkdirSync(project)
+  const code = (title: string) => board.create(todo(), { title, description: '', folder: project })
+  const card = code('Code')
+  await board.start(card.id, 'quick')
+  await waitForEnd(card.id)
+
+  board.requestPermission(card.id, { action: 'command', target: 'make' }, 'Needed')
+  await board.allowAlways(find(card.id).decisions[0].id)
+  await waitForEnd(card.id)
+  expect(read('arguments.txt')).toContain('--resume conversation-1')
+  expect(read('arguments.txt')).toContain('{"permissions":{"allow":["Bash(make)"]}}')
+  expect(board.getSettings().savedPermissions).toEqual({ [todo()]: [{ action: 'command', target: 'make' }], [second()]: [] })
+
+  // Another card, both providers, and a new conversation.
+  const other = code('Other')
+  await board.start(other.id, 'quick')
+  await waitForEnd(other.id)
+  expect(read('arguments.txt')).toContain('Bash(make)')
+  expect(board.requestPermission(other.id, { action: 'command', target: 'make' }, 'Needed')).toContain('already')
+  await board.start(other.id, 'gemini')
+  await waitForEnd(other.id)
+  expect(read('arguments.txt')).toContain('command(make)')
+
+  // Changing other settings keeps it, and another list does not get it.
+  board.setPermission('commit', true)
+  board.setProjectPermission(second(), 'push', 'open')
+  expect(board.getSettings().savedPermissions[todo()]).toHaveLength(1)
+  const elsewhere = board.create(second(), { title: 'Elsewhere', description: '', folder: project })
+  await board.start(elsewhere.id, 'quick')
+  await waitForEnd(elsewhere.id)
+  expect(read('arguments.txt')).not.toContain('Bash(make)')
+
+  // Neither a hand-edited file nor an old entry opens what the settings close or what can not be asked for.
+  writeFileSync(join(root, 'data/permissions.json'), JSON.stringify({ always: { [todo()]: [
+    { action: 'command', target: 'rm a' }, { action: 'command', target: 'git push' }, { action: 'command', target: 'ls && ls' },
+    { action: 'write', target: '/' }, { action: 'read', target: '/a/../b' }, { action: 'other', target: 'a' }, null,
+    { action: 'command', target: 'make all' }
+  ] } }))
+  await board.start(card.id, 'quick')
+  await waitForEnd(card.id)
+  expect(read('arguments.txt')).toContain('{"permissions":{"allow":["Bash(make all)"]}}')
+
+  board.removeAlways(todo(), { action: 'command', target: 'make all' })
+  await board.start(card.id, 'quick')
+  await waitForEnd(card.id)
+  expect(read('arguments.txt')).not.toContain('make all')
+})
+
+test('saved permissions of a shared project only open reading, and go with their list', async () => {
+  const { call, orchestrate, endTurn } = useOrchestrator()
+  const [a, b] = ['A', 'B'].map(createCode)
+  writeFileSync(join(root, 'data/permissions.json'), JSON.stringify({ always: {
+    [todo()]: [{ action: 'command', target: 'make' }, { action: 'read', target: '/other' }],
+    [second()]: [{ action: 'command', target: 'make' }]
+  } }))
+
+  await orchestrate(a.id)
+  void board.orchestrate(b.id)
+  expect(read('boss.prompt')).toMatch(/only for an agent with access "project":\n- run the command `make`\n/)
+  await call('assign_task', { task: a.id, agent: 'worker', access: 'files', files: ['src/a'] })
+  await call('assign_task', { task: b.id, agent: 'worker', access: 'files', files: ['src/b'] })
+  await expect.poll(() => exists('A.arguments')).toBe(true)
+  expect(read('A.arguments')).toContain('Read(//other)')
+  expect(read('A.arguments')).not.toContain('Bash(make)')
+  await endTurn()
+
+  const removed = second()
+  board.removeList(removed)
+  expect(read('data/permissions.json')).not.toContain(`"${removed}"`)
 })
 
 test('an agent that is allowed something while it works goes on after its turn', async () => {
@@ -831,12 +930,49 @@ test('done cards can be archived and come back with their sessions', async () =>
   await refused('cardRunning', () => board.setArchived(a.id, true))
 })
 
+test('the texts of a card change without its folder, and only while nothing works on it', async () => {
+  const project = join(root, 'gone')
+  mkdirSync(project)
+  const card = board.create(todo(), { title: 'Task', description: 'Details', folder: project })
+  // A folder that can not be reached now stays, also when the texts change.
+  rmSync(project, { recursive: true })
+
+  board.editText(card.id, '  New title  ', null)
+  expect(find(card.id)).toMatchObject({ title: 'New title', description: 'Details', folder: project })
+  board.editText(card.id, null, '  More  ')
+  expect(find(card.id)).toMatchObject({ title: 'New title', description: 'More', folder: project })
+  board.editText(card.id, null, '')
+  expect(find(card.id).description).toBe('')
+  await refused('invalidCard', () => board.editText(card.id, '   ', null))
+
+  const running = create('Running')
+  await board.start(running.id, 'slow')
+  await refused('cardRunning', () => board.editText(running.id, 'Other', null))
+
+  board.setArchived(card.id, true)
+  await refused('cardArchived', () => board.editText(card.id, 'Other', null))
+  expect(find(card.id).title).toBe('New title')
+})
+
+test('a change of the open card from elsewhere keeps what the user is typing', () => {
+  const card = board.create(todo(), { title: 'Task', description: 'Details' })
+  let state = boardReducer({ ...emptyBoard, isLoaded: true }, { type: 'event', event: { type: 'card', card } })
+  state = boardReducer(state, { type: 'selected', cardId: card.id })
+  state = boardReducer(state, { type: 'edited', edits: { title: 'Typing' } })
+
+  board.editText(card.id, 'From the phone', 'Also from the phone')
+  state = boardReducer(state, { type: 'event', event: { type: 'card', card: find(card.id) } })
+
+  expect(state.selection?.edits).toMatchObject({ title: 'Typing', description: 'Also from the phone' })
+})
+
 test('a board of version 7 keeps its cards', () => {
   const file = join(root, 'seven.db')
   new Database(file).close()
   const old = new DatabaseSync(file)
   old.exec(`ALTER TABLE cards DROP COLUMN doneAt; ALTER TABLE cards DROP COLUMN archivedAt; ALTER TABLE sessions DROP COLUMN effort;
-    ALTER TABLE decisions DROP COLUMN permission; ALTER TABLE lists DROP COLUMN color;
+    ALTER TABLE sessions DROP COLUMN access; ALTER TABLE decisions DROP COLUMN permission; ALTER TABLE lists DROP COLUMN color;
+    ALTER TABLE lists DROP COLUMN isHidden; ALTER TABLE sessions DROP COLUMN isRemote;
     INSERT INTO cards (title, description, kind, position, createdAt) VALUES ('Kept', '', 'general', 0, ''); PRAGMA user_version = 7;`)
   old.close()
 
@@ -930,6 +1066,33 @@ test('stopping ends the agent and the commands it started', async () => {
   await expect.poll(() => isAlive(Number(read('child.txt')))).toBe(false)
 })
 
+test('a deleted session takes its steps along, but not while it runs', async () => {
+  const card = create('Task')
+  await board.start(card.id, 'quick')
+  const first = (await waitForEnd(card.id)).id
+  await board.start(card.id, 'slow')
+  const second = find(card.id).session!.id
+  await refused('cardRunning', () => board.removeSession(second))
+  await expect.poll(() => read('child.txt')).toMatch(/\d+\n/)
+  await board.stop(card.id)
+
+  board.removeSession(second)
+
+  expect(find(card.id).session?.id).toBe(first)
+  expect(board.getSessions(card.id).map((x) => x.session.id)).toEqual([first])
+  expect(events).toContainEqual(expect.objectContaining({ type: 'sessionDeleted', sessionId: second }))
+  board.removeSession(first)
+  expect(find(card.id).session).toBeNull()
+})
+
+test('a card without a list goes with its last session', async () => {
+  const id = await board.startNew({ agentId: 'quick', prompt: 'Question', folder: null })
+
+  board.removeSession((await waitForEnd(id)).id)
+
+  expect(find(id)).toBeUndefined()
+})
+
 test('too many agents are refused', async () => {
   for (const agent of ['slow', 'slow2']) {
     await board.start(create(agent).id, agent)
@@ -995,6 +1158,84 @@ test('a missing command is refused and can be tried again', async () => {
   await board.start(card.id, 'quick')
 
   expect((await waitForEnd(card.id)).state).toBe('finished')
+})
+
+test('a message from the phone closes builds and tests unless the computer allows them', async () => {
+  const project = join(root, 'project')
+  mkdirSync(project)
+  const card = board.create(todo(), { title: 'Code', description: '', folder: project })
+  const isLimited = () => read('arguments.txt').includes('--disallowedTools no-build')
+  const run = async (action: Promise<void>) => {
+    await action
+    await waitForEnd(card.id)
+    return isLimited()
+  }
+
+  expect(await run(board.start(card.id, 'quick', '', true))).toBe(true)
+  expect(read('prompt.txt')).toContain('came from the phone')
+  // Going on without a new origin, as after an approval, keeps it.
+  expect(await run(board.reply(card.id, 'Go on'))).toBe(true)
+  expect(await run(board.reply(card.id, 'On the computer', false))).toBe(false)
+  expect(await run(board.reply(card.id, 'From the phone', true))).toBe(true)
+
+  const access = tools.grant({ cardId: card.id, listId: todo(), isOrchestrator: false, canAsk: true })
+  const ask = (action: string, target: string) =>
+    callTool(access, 'tools/call', { name: 'request_permission', arguments: { action, target, reason: 'Needed' } })
+  expect(await ask('command', 'npm test')).toMatchObject({ result: { isError: true } })
+  // Inside the project and a plain command can be saved for good, the settings of the agents can not.
+  await ask('write', join(project, 'a.txt'))
+  await ask('command', 'xcodebuild -list')
+  await ask('write', join(project, '.claude/settings.json'))
+  await ask('command', './run.sh')
+  expect(find(card.id).decisions.map((x) => board.getRemoteApproval(x.id)))
+    .toEqual(['listRequest', 'listRequest', 'request', 'request'])
+
+  remoteBuilds = true
+  expect(await run(board.reply(card.id, 'From the phone', true))).toBe(false)
+})
+
+test('a session started in a list from the phone is a card of it, with the limits of a phone', async () => {
+  const listId = todo()
+  await board.startInList(listId, 'quick', ' First line\nmore ', true)
+  const [card] = board.getCards().filter((x) => x.listId === listId)
+  await waitForEnd(card.id)
+
+  expect(card).toMatchObject({ title: 'First line', description: 'First line\nmore' })
+  expect(board.isRemoteCard(card.id)).toBe(true)
+  expect(read('arguments.txt')).toContain('--disallowedTools no-build')
+  expect(read('prompt.txt')).toContain('came from the phone')
+
+  const count = board.getCards().length
+  await refused('unknownAgent', () => board.startInList(listId, 'nobody', 'Task', true))
+  await refused('invalidCard', () => board.startInList(listId, 'quick', '  ', true))
+  await refused('unknownList', () => board.startInList(listId + 100, 'quick', 'Task', true))
+  expect(board.getCards()).toHaveLength(count)
+})
+
+test('a phone does not reach a session without a card', async () => {
+  mkdirSync(join(root, 'main'), { recursive: true })
+  const id = await board.startNew({ agentId: 'quick', prompt: 'Run anything', folder: null, access: 'agentsFull' })
+  await waitForEnd(id)
+  const listed = create('Listed')
+
+  expect([id, listed.id].map((x) => board.isRemoteCard(x))).toEqual([false, true])
+  expect([id, listed.id].map((x) => board.canStartRemotely(x))).toEqual([false, true])
+})
+
+test('an orchestrator does not build for a task from the phone', async () => {
+  const { call, end, endTurn } = useOrchestrator()
+  const a = createCode('A')
+
+  await board.orchestrate(a.id, '', true)
+  await expect.poll(() => exists('boss.arguments')).toBe(true)
+  await call('assign_task', { task: a.id, agent: 'worker', access: 'project' })
+  await expect.poll(() => exists('A.arguments')).toBe(true)
+  expect(read('A.arguments')).toContain('--disallowedTools no-build')
+  await endTurn()
+  await end('A')
+  await expect.poll(() => read('boss.prompt')).toMatch(/has ended \(done\)/)
+  expect(read('boss.arguments')).toContain('no-build')
+  await endTurn()
 })
 
 test('an orchestrator gives its tasks to agents, and its session ends with the last one', async () => {
@@ -1287,6 +1528,42 @@ test('no agent is started when its provider is nearly out of quota', async () =>
   await expect.poll(getStates).toEqual(['done', 'failed', 'done'])
 })
 
+test('separate quota groups on one provider do not block each other', async () => {
+  const { call, orchestrate, endTurn, getStates } = useOrchestrator()
+  const [a, b] = ['A', 'B'].map(createCode)
+  writeFileSync(join(root, 'with3p'), '')
+  writeFileSync(join(root, 'low'), '')
+
+  await orchestrate(a.id)
+  const stateText = (await call('get_tasks', {}) as { result: { content: { text: string }[] } }).result.content[0].text
+  expect(stateText).toContain('- metered: five_hour 5% left')
+  expect(stateText).toContain('- metered (Claude 5.5): five_hour 100% left')
+  expect(stateText).toContain('- metered3p: metered3p (metered, quota: metered (Claude 5.5)).')
+
+  // Default group is nearly empty, so metered is refused, while metered3p in the separate group runs.
+  expect(await call('assign_task', { task: a.id, agent: 'metered', access: 'read' })).toMatchObject({ result: { isError: true } })
+  expect(await call('assign_task', { task: a.id, agent: 'metered3p', access: 'read' }))
+    .toMatchObject({ result: { content: [{ text: 'Started with metered3p.' }] } })
+  await expect.poll(getStates).toEqual(['done'])
+  await endTurn()
+  await expect.poll(() => read('boss.prompt')).toContain(`Task #${a.id} has ended (done)`)
+  await endTurn()
+  await expect.poll(() => board.orchestrator.describe()).toEqual([])
+
+  // The other way round: 3p group is nearly empty while default group has quota left.
+  rmSync(join(root, 'low'))
+  writeFileSync(join(root, 'low3p'), '')
+  await board.start(board.create(second(), { title: 'Refresh', description: '' }).id, 'metered')
+  await expect.poll(() => runner.getFullestWindow('metered', 'claude')?.utilization).toBeCloseTo(0.95)
+  expect(runner.getFullestWindow('metered')?.utilization).toBeCloseTo(0.25)
+
+  await orchestrate(b.id)
+  expect(await call('assign_task', { task: b.id, agent: 'metered3p', access: 'read' })).toMatchObject({ result: { isError: true } })
+  expect(await call('assign_task', { task: b.id, agent: 'metered', access: 'read' }))
+    .toMatchObject({ result: { content: [{ text: 'Started with metered.' }] } })
+  await expect.poll(getStates).toEqual(['done'])
+})
+
 test('commit and push can be set per project without leaking across projects or broken files', async () => {
   const shared = join(root, 'projects/shared')
   mkdirSync(shared, { recursive: true })
@@ -1468,6 +1745,7 @@ test('upgrading a version 10 database adds list color without losing lists', () 
   const old = new DatabaseSync(file)
   old.exec(`
     CREATE TABLE lists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, position INTEGER NOT NULL) STRICT;
+    CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT) STRICT;
     INSERT INTO lists VALUES (1, 'Universal', 0), (2, 'TowerDefense', 1);
     PRAGMA user_version = 10;
   `)
@@ -1475,12 +1753,30 @@ test('upgrading a version 10 database adds list color without losing lists', () 
 
   const upgraded = new Database(file)
   expect(upgraded.getLists()).toEqual([
-    { id: 1, name: 'Universal', color: null },
-    { id: 2, name: 'TowerDefense', color: null }
+    { id: 1, name: 'Universal', color: null, isHidden: false },
+    { id: 2, name: 'TowerDefense', color: null, isHidden: false }
   ])
   upgraded.setListColor(1, 'amber')
   expect(upgraded.getLists()[0].color).toBe('amber')
   upgraded.close()
+})
+
+test('a hidden list keeps its cards, takes new ones, survives a restart, and can be shown again', async () => {
+  const card = board.create(todo(), { title: 'Stays', description: '' })
+  board.setListHidden(todo(), true)
+
+  expect(board.getLists().map((x) => x.isHidden)).toEqual([true, false])
+  expect(events.findLast((x) => x.type === 'lists')).toMatchObject({ lists: [{ id: todo(), isHidden: true }, { isHidden: false }] })
+  expect(board.getCards().find((x) => x.id === card.id)).toMatchObject({ listId: todo() })
+  expect(board.create(todo(), { title: 'Added while hidden', description: '' }).listId).toBe(todo())
+
+  const reopened = new Database(join(root, 'data/board.db'))
+  expect(reopened.getLists().map((x) => x.isHidden)).toEqual([true, false])
+  reopened.close()
+
+  board.setListHidden(todo(), false)
+  expect(board.getLists().map((x) => x.isHidden)).toEqual([false, false])
+  await refused('unknownList', () => board.setListHidden(999, true))
 })
 
 test('appearance settings are saved, survive a restart, and ignore broken files', () => {
@@ -1510,6 +1806,238 @@ test('appearance settings are saved, survive a restart, and ignore broken files'
   // A corrupted file falls back to defaults.
   writeFileSync(join(root, 'data/appearance.json'), '{broken')
   expect(board.getSettings().appearance).toEqual({ theme: 'system', accent: 'indigo' })
+})
+
+test('an orchestrator can delegate a task to another project orchestrator and follow it', async () => {
+  const { call, orchestrate, end, endTurn } = useOrchestrator()
+  const secondCode = join(root, 'projects/second/src')
+  mkdirSync(secondCode, { recursive: true })
+  writeNotes('Projects/Second/MEMORY.md', `Proje klasörü: \`${root}/projects/second\``)
+  board.setOrchestrator(second(), 'boss2')
+  const secondAccess = tools.grant({ cardId: 0, listId: second(), isOrchestrator: true })
+  const callSecond = (name: string, input: object) => callTool(secondAccess, 'tools/call', { name, arguments: input })
+  const getSecondTurns = () => (exists('boss2.turns') ? read('boss2.turns').replace(/\n/g, '').length : 0)
+  const endSecondTurn = async () => {
+    const count = () => events.filter((x) => x.type === 'session' && x.session.agentId === 'boss2' && x.session.state === 'finished').length
+    const before = count()
+    writeFileSync(join(root, 'boss2.end'), '')
+    await expect.poll(count).toBeGreaterThan(before)
+  }
+
+  const a = createCode('A')
+  await orchestrate(a.id)
+  expect(read('boss.prompt')).toContain('Other projects:\n- Second')
+  expect(read('boss.arguments')).toContain('mcp__multiagenttool__delegate_task')
+
+  const delegated = await call('delegate_task', { task: a.id, project: 'Second', title: 'S part', description: 'Do second part' })
+  expect(delegated).toMatchObject({ result: { content: [{ text: expect.stringContaining('Delegated to "Second" as task #') }] } })
+  const subCard = board.getCards().find((x) => x.listId === second() && x.title === 'S part')!
+  expect(subCard).toMatchObject({ description: 'Do second part' })
+
+  await expect.poll(getSecondTurns, { timeout: 5000 }).toBe(1)
+  expect(read('boss2.prompt')).toContain(`delegated from "Demo" #${a.id}`)
+
+  // Sender ends its turn, stays open while delegation is active, and takes no agent slot.
+  await endTurn()
+  const senderOrch = () => board.orchestrator.describe().find((x) => x.listId === todo())
+  const targetOrch = () => board.orchestrator.describe().find((x) => x.listId === second())
+  expect(senderOrch()).toMatchObject({
+    isBusy: false,
+    delegations: [{ cardId: subCard.id, listId: second(), fromCardId: a.id, state: 'running' }]
+  })
+  expect(targetOrch()).toMatchObject({
+    tasks: [{ cardId: subCard.id, delegatedFrom: { listId: todo(), cardId: a.id } }]
+  })
+
+  // Target orchestrator assigns the delegated task to a worker in its own project.
+  await callSecond('assign_task', { task: subCard.id, agent: 'worker', access: 'project' })
+  await endSecondTurn()
+  await expect.poll(() => exists('S.prompt')).toBe(true)
+
+  // Worker finishes -> target orchestrator wakes and finishes -> target closes, sender wakes with result.
+  await end('S')
+  await expect.poll(getSecondTurns).toBe(2)
+  await endSecondTurn()
+  await expect.poll(targetOrch).toBeUndefined()
+  await expect.poll(() => read('boss.prompt')).toMatch(new RegExp(`Delegated task #${subCard.id} in "Second" has finished[^]*<answer>\\ndone`))
+  expect(senderOrch()?.delegations).toMatchObject([{ cardId: subCard.id, state: 'done' }])
+  expect(await call('read_task', { task: subCard.id })).toMatchObject({
+    result: { content: [{ text: expect.stringContaining('Last answer of the agent:\n<answer>\ndone') }] }
+  })
+
+  // Sender completes its own task and closes cleanly.
+  await call('assign_task', { task: a.id, agent: 'worker', access: 'project' })
+  await endTurn()
+  await expect.poll(() => exists('A.prompt')).toBe(true)
+  await end('A')
+  await expect.poll(() => read('boss.prompt')).toContain(`Task #${a.id} has ended (done)`)
+  await endTurn()
+  await expect.poll(() => board.orchestrator.describe()).toEqual([])
+})
+
+test('delegation prevents loops, chains and excessive delegations', async () => {
+  const { call, orchestrate, endTurn } = useOrchestrator()
+  mkdirSync(join(root, 'projects/second'), { recursive: true })
+  writeNotes('Projects/Second/MEMORY.md', `Proje klasörü: \`${root}/projects/second\``)
+  board.addList('NoFolder')
+  board.setOrchestrator(second(), 'boss2')
+  const secondAccess = tools.grant({ cardId: 0, listId: second(), isOrchestrator: true })
+  const callSecond = (name: string, input: object) => callTool(secondAccess, 'tools/call', { name, arguments: input })
+  const getSecondTurns = () => (exists('boss2.turns') ? read('boss2.turns').replace(/\n/g, '').length : 0)
+
+  const a = createCode('A')
+  await orchestrate(a.id)
+
+  // Invalid targets: same project, unknown project, project without folder, empty fields.
+  for (const input of [
+    { task: a.id, project: 'Demo', title: 'X', description: 'Y' },
+    { task: a.id, project: 'Missing', title: 'X', description: 'Y' },
+    { task: a.id, project: 'NoFolder', title: 'X', description: 'Y' },
+    { task: a.id, project: 'Second', title: ' ', description: 'Y' },
+    { task: a.id, project: 'Second', title: 'X', description: ' ' }
+  ]) {
+    expect(await call('delegate_task', input)).toMatchObject({ result: { isError: true } })
+  }
+
+  // Delegate 3 times (the limit). The 4th is refused.
+  for (const title of ['S1', 'S2', 'S3']) {
+    expect(await call('delegate_task', { task: a.id, project: 'Second', title, description: 'Work' })).not.toHaveProperty('result.isError')
+  }
+  expect(await call('delegate_task', { task: a.id, project: 'Second', title: 'S4', description: 'Too many' }))
+    .toMatchObject({ result: { isError: true, content: [{ text: expect.stringContaining('limit') }] } })
+
+  await expect.poll(getSecondTurns, { timeout: 5000 }).toBe(1)
+  const subCard = board.getCards().find((x) => x.listId === second() && x.title === 'S1')!
+
+  // A delegated task can not delegate further.
+  expect(await callSecond('delegate_task', { task: subCard.id, project: 'Demo', title: 'Back', description: 'Chain' }))
+    .toMatchObject({ result: { isError: true, content: [{ text: expect.stringContaining('can not delegate further') }] } })
+
+  // Even an independent task in Second can not delegate back to Demo while Demo waits on Second (loop).
+  const ownSecond = board.create(second(), { title: 'Own', description: '' })
+  void board.orchestrate(ownSecond.id)
+  expect(await callSecond('delegate_task', { task: ownSecond.id, project: 'Demo', title: 'Loop', description: 'Loop' }))
+    .toMatchObject({ result: { isError: true, content: [{ text: expect.stringContaining('already waiting for this project') }] } })
+
+  await endTurn()
+})
+
+test('delegated tasks report waiting for user and handle stop on either side', async () => {
+  const { call, orchestrate, end, endTurn } = useOrchestrator()
+  mkdirSync(join(root, 'projects/second'), { recursive: true })
+  writeNotes('Projects/Second/MEMORY.md', `Proje klasörü: \`${root}/projects/second\``)
+  board.setOrchestrator(second(), 'boss2')
+  const secondAccess = tools.grant({ cardId: 0, listId: second(), isOrchestrator: true })
+  const callSecond = (name: string, input: object) => callTool(secondAccess, 'tools/call', { name, arguments: input })
+  const getSecondTurns = () => (exists('boss2.turns') ? read('boss2.turns').replace(/\n/g, '').length : 0)
+  const endSecondTurn = async () => {
+    const count = () => events.filter((x) => x.type === 'session' && x.session.agentId === 'boss2' && x.session.state === 'finished').length
+    const before = count()
+    writeFileSync(join(root, 'boss2.end'), '')
+    await expect.poll(count).toBeGreaterThan(before)
+  }
+
+  const a = createCode('A')
+  await orchestrate(a.id)
+  await call('delegate_task', { task: a.id, project: 'Second', title: 'S perm', description: 'Needs perm' })
+  const sub1 = board.getCards().find((x) => x.listId === second() && x.title === 'S perm')!
+  await endTurn()
+  await expect.poll(getSecondTurns, { timeout: 5000 }).toBe(1)
+
+  // Target worker asks for permission -> sender is notified that it waits for the user.
+  await callSecond('assign_task', { task: sub1.id, agent: 'worker', access: 'project' })
+  await endSecondTurn()
+  await expect.poll(() => exists('S.prompt')).toBe(true)
+  expect(board.requestPermission(sub1.id, { action: 'command', target: 'make' }, 'Needed')).toBeNull()
+  await end('S')
+  await expect.poll(getSecondTurns).toBe(2)
+  await endSecondTurn()
+  await expect.poll(() => read('boss.prompt')).toContain(`Delegated task #${sub1.id} in "Second" is waiting for the user`)
+  expect(board.orchestrator.describe().find((x) => x.listId === todo())?.delegations).toMatchObject([{ cardId: sub1.id, state: 'waiting' }])
+  await endTurn()
+
+  // User approves -> worker finishes -> sender is notified that it is done.
+  await board.decide(find(sub1.id).decisions[0].id, true)
+  await expect.poll(() => exists('.arguments')).toBe(true)
+  await end('')
+  await expect.poll(getSecondTurns).toBe(3)
+  await endSecondTurn()
+  await expect.poll(() => read('boss.prompt')).toContain(`Delegated task #${sub1.id} in "Second" has finished`)
+
+  // Stopping target orchestrator notifies sender.
+  await call('delegate_task', { task: a.id, project: 'Second', title: 'T stop', description: 'Stop target' })
+  const sub2 = board.getCards().find((x) => x.listId === second() && x.title === 'T stop')!
+  await endTurn()
+  await expect.poll(getSecondTurns).toBe(4)
+  const targetBossCardId = board.orchestrator.describe().find((x) => x.listId === second())!.cardId
+  await board.stop(targetBossCardId)
+  await expect.poll(() => read('boss.prompt')).toContain(`Delegated task #${sub2.id} in "Second" was stopped by the user`)
+
+  // Stopping sender orchestrator cancels active delegated task on target side.
+  await call('delegate_task', { task: a.id, project: 'Second', title: 'U cancel', description: 'Cancel from sender' })
+  const sub3 = board.getCards().find((x) => x.listId === second() && x.title === 'U cancel')!
+  await expect.poll(getSecondTurns).toBe(5)
+  expect(await call('stop_task', { task: sub3.id })).toMatchObject({ result: { content: [{ text: expect.stringContaining('being stopped') }] } })
+  await expect.poll(() => board.orchestrator.describe().find((x) => x.listId === second())).toBeUndefined()
+  await endTurn()
+
+  // Replying resets the delegation limit and lets sender delegate again; stopping sender stops target too.
+  const senderBossCardId = board.orchestrator.describe().find((x) => x.listId === todo())!.cardId
+  await board.reply(senderBossCardId, 'Try again')
+  await call('delegate_task', { task: a.id, project: 'Second', title: 'V stopall', description: 'Cancel on stop all' })
+  await endTurn()
+  await expect.poll(getSecondTurns).toBe(6)
+  await board.stop(senderBossCardId)
+  await expect.poll(() => board.orchestrator.describe()).toEqual([])
+  expect(runner.runningCount).toBe(0)
+})
+
+test('a task that was only delegated is done once the orchestrator has heard the result', async () => {
+  const { call, orchestrate, end, endTurn } = useOrchestrator()
+  mkdirSync(join(root, 'projects/second'), { recursive: true })
+  writeNotes('Projects/Second/MEMORY.md', `Proje klasörü: \`${root}/projects/second\``)
+  board.setOrchestrator(second(), 'boss2')
+  const secondAccess = tools.grant({ cardId: 0, listId: second(), isOrchestrator: true })
+  const callSecond = (name: string, input: object) => callTool(secondAccess, 'tools/call', { name, arguments: input })
+  const getSecondTurns = () => (exists('boss2.turns') ? read('boss2.turns').replace(/\n/g, '').length : 0)
+
+  const a = createCode('A')
+  await orchestrate(a.id)
+  await call('delegate_task', { task: a.id, project: 'Second', title: 'S all', description: 'All of it' })
+  const sub = board.getCards().find((x) => x.listId === second() && x.title === 'S all')!
+  await endTurn()
+  await expect.poll(getSecondTurns, { timeout: 5000 }).toBe(1)
+  await callSecond('assign_task', { task: sub.id, agent: 'worker', access: 'project' })
+  await end('boss2')
+  await expect.poll(() => exists('S.prompt')).toBe(true)
+  await end('S')
+  await expect.poll(getSecondTurns).toBe(2)
+  await end('boss2')
+
+  await expect.poll(() => read('boss.prompt')).toContain(`Task #${a.id} counts as done when you end this turn`)
+  expect(board.orchestrator.describe().find((x) => x.listId === todo())?.tasks)
+    .toMatchObject([{ cardId: a.id, state: 'new', agentId: null }])
+  // The sender assigns nothing, so nothing is left and its conversation ends.
+  await endTurn()
+  await expect.poll(() => board.orchestrator.describe()).toEqual([])
+  expect(find(a.id)).toMatchObject({ doneAt: null, session: null })
+})
+
+test('a long answer reaches the orchestrator with its start and its end', async () => {
+  const { call, orchestrate, end, endTurn } = useOrchestrator()
+  const text = `FIRST ${'x'.repeat(9000)} LAST`
+  const line = { type: 'assistant', uuid: 'long', message: { content: [{ type: 'text', text }] } }
+  writeFileSync(join(root, 'long'), `${JSON.stringify(line)}\n`)
+  const a = createCode('A')
+  await orchestrate(a.id)
+  await call('assign_task', { task: a.id, agent: 'worker', access: 'project' })
+  await endTurn()
+  await expect.poll(() => exists('A.prompt')).toBe(true)
+  await end('A')
+
+  await expect.poll(() => exists('boss.prompt') && read('boss.prompt'))
+    .toMatch(/<answer>\nFIRST x+\n\[\.\.\. \d+ characters left out \.\.\.\]\nx+ LAST\n<\/answer>/)
+  await endTurn()
 })
 
 // A project with code whose orchestrator is played by the test.
@@ -1604,6 +2132,14 @@ async function waitForEnd(cardId: number): Promise<SessionView> {
   return find(cardId).session!
 }
 
+async function waitFor(check: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 200 && !check(); attempt++) {
+    await delay(20)
+  }
+
+  expect(check()).toBe(true)
+}
+
 function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0)
@@ -1616,3 +2152,285 @@ function isAlive(pid: number): boolean {
 async function refused(code: BoardErrorCode, action: () => unknown): Promise<void> {
   await expect((async () => action())()).rejects.toMatchObject({ code })
 }
+
+test('attachments are passed to agents on start and follow-up, kept on archive, and removed on card delete', async () => {
+  const card = create('Check attachments')
+  const img = join(root, 'ui.png')
+  const pdf = join(root, 'spec.pdf')
+  writeFileSync(img, Buffer.from([137, 80, 78, 71]))
+  writeFileSync(pdf, '%PDF-1.4')
+
+  const [first] = await board.addAttachments(card.id, [img])
+  expect(find(card.id).attachments).toHaveLength(1)
+  expect(events.some((x) => x.type === 'attachments' && x.cardId === card.id)).toBe(true)
+
+  // Start with Claude provider and verify attachment path and read-only folder arguments.
+  await board.start(card.id, 'quick', '')
+  await waitForEnd(card.id)
+  const firstPrompt = read('prompt.txt')
+  const firstArgs = read('arguments.txt')
+  const attFolder = join(root, 'data/attachments', String(card.id))
+  expect(firstPrompt).toContain('ui.png')
+  expect(firstPrompt).toContain(attFolder)
+  expect(firstArgs).toContain(`--add-dir ${attFolder}`)
+
+  // Add a second file after the start and send a follow-up message.
+  await board.addAttachments(card.id, [pdf])
+  await board.reply(card.id, 'Also check the PDF')
+  await waitForEnd(card.id)
+  const replyPrompt = read('prompt.txt')
+  expect(replyPrompt).toContain('spec.pdf')
+  expect(replyPrompt).toContain('Also check the PDF')
+
+  // Also works with Antigravity provider.
+  await board.start(card.id, 'gemini', '')
+  await waitForEnd(card.id)
+  const geminiArgs = read('arguments.txt')
+  expect(geminiArgs).toContain(`--add-dir ${attFolder}`)
+  expect(geminiArgs).toContain(`read_file(${attFolder})`)
+  expect(geminiArgs).toContain(`write_file(${attFolder})`)
+
+  // Archiving keeps attachment files on disk.
+  board.setArchived(card.id, true)
+  expect(existsSync(attFolder)).toBe(true)
+  await refused('cardArchived', () => board.addAttachments(card.id, [img]))
+  await refused('cardArchived', () => board.removeAttachment(first.id))
+
+  // Unarchiving and removing the card deletes its attachment folder.
+  board.setArchived(card.id, false)
+  board.remove(card.id)
+  expect(existsSync(attFolder)).toBe(false)
+})
+
+test('a new session in the main folder keeps its access mode across replies and restarts', async () => {
+  writeNotes('Claude/MEMORY.md', 'Claude memory')
+  writeNotes('Gemini/MEMORY.md', 'Gemini memory')
+  const mainFolder = join(root, 'main')
+
+  // Settings deleteFiles is off, but agentsFiles opens delete in mainFolder and keeps commit/push closed.
+  board.setPermission('deleteFiles', false)
+  board.setPermission('commit', true)
+  board.setPermission('push', true)
+
+  const filesCard = await board.startNew({ agentId: 'quick', prompt: 'Edit memory', folder: null, access: 'agentsFiles' })
+  await waitForEnd(filesCard)
+  expect(find(filesCard)?.folder).toBe(mainFolder)
+  expect(read('arguments.txt')).toContain('--code')
+  expect(read('arguments.txt')).toContain('open-delete')
+  expect(read('arguments.txt')).toContain('no-commit')
+  expect(read('arguments.txt')).toContain('no-push')
+  expect(read('arguments.txt')).not.toContain('--read')
+  expect(read('prompt.txt')).toContain('They are files of your current folder: you may change them when the task asks for it.')
+  expect(read('prompt.txt')).toContain('Files only.')
+  expect(read('prompt.txt')).not.toContain('(read-only)')
+
+  await board.reply(filesCard, 'Delete an old note')
+  await waitForEnd(filesCard)
+  expect(read('arguments.txt')).toContain('open-delete')
+  expect(read('arguments.txt')).toContain('no-commit')
+  expect(read('prompt.txt')).toContain('Files only.')
+
+  // agentsFull works with both Claude and Antigravity and survives a database reopen (app restart).
+  const fullClaude = await board.startNew({ agentId: 'quick', prompt: 'Run anything', folder: null, access: 'agentsFull' })
+  await waitForEnd(fullClaude)
+  expect(find(fullClaude)?.folder).toBe(mainFolder)
+  expect(read('arguments.txt')).toContain('--full')
+  expect(read('arguments.txt')).not.toContain('--code')
+  expect(read('prompt.txt')).toContain('Full access.')
+  expect(read('prompt.txt')).toContain('They are files of your current folder: you may change them when the task asks for it.')
+
+  const fullGemini = await board.startNew({ agentId: 'gemini', prompt: 'Run anything', folder: null, access: 'agentsFull' })
+  await waitForEnd(fullGemini)
+  expect(read('arguments.txt')).toContain('--full')
+  expect(read('arguments.txt')).not.toContain('--code')
+
+  // Simulate an app restart by opening a fresh Database on the same file.
+  const reopened = new Database(join(root, 'data/board.db'))
+  try {
+    expect(reopened.getLatestSession(filesCard)?.access).toBe('agentsFiles')
+    expect(reopened.getLatestSession(fullClaude)?.access).toBe('agentsFull')
+    expect(reopened.getLatestSession(fullGemini)?.access).toBe('agentsFull')
+  } finally {
+    reopened.close()
+  }
+
+  // When a project folder is chosen, access is ignored and the session runs in that folder with normal settings.
+  const code = join(root, 'projects/Other')
+  mkdirSync(code, { recursive: true })
+  const codeCard = await board.startNew({ agentId: 'quick', prompt: 'Code task', folder: code, access: 'agentsFull' })
+  await waitForEnd(codeCard)
+  expect(find(codeCard)?.folder).toBe(code)
+  expect(read('arguments.txt')).toContain('--code')
+  expect(read('arguments.txt')).not.toContain('--full')
+  expect(db.getLatestSession(codeCard)?.access).toBeNull()
+})
+
+test('handoff transfers card context, folder, access and scoped permissions between providers and stops running agents', async () => {
+  const code = join(root, 'projects/HandoffApp')
+  mkdirSync(code, { recursive: true })
+  const extraRead = join(root, 'extra-read')
+  mkdirSync(extraRead, { recursive: true })
+
+  const card = board.create(todo(), { title: 'Migrate API', description: 'Switch to v2', folder: code })
+  await refused('noConversation', () => board.handoff(card.id, 'gemini'))
+
+  // Start with Claude-style agent and approve one read permission and one command permission.
+  await board.start(card.id, 'quick')
+  await waitForEnd(card.id)
+  const firstSession = db.getLatestSession(card.id)!
+  db.addApprovedRequest(firstSession.id, 'Demo', { action: 'read', target: extraRead })
+  db.addApprovedRequest(firstSession.id, 'Demo', { action: 'command', target: 'npm run lint' })
+
+  // Hand off from Claude-style ("quick") to Antigravity ("gemini"): read carries over, command does not.
+  await board.handoff(card.id, 'gemini', 'Finish the remaining endpoint')
+  await waitForEnd(card.id)
+  const geminiArgs = read('arguments.txt')
+  expect(geminiArgs).toContain('Handoff from a previous session on this card:')
+  expect(geminiArgs).toContain('Previous agent: quick')
+  expect(geminiArgs).toContain('Finish the remaining endpoint')
+  expect(geminiArgs).toContain(`read_file(${extraRead})`)
+  expect(geminiArgs).not.toContain('command(npm run lint)')
+  expect(board.getSessions(card.id)).toHaveLength(2)
+
+  // Hand off from Antigravity ("gemini") back to Claude-style ("quick").
+  await board.handoff(card.id, 'quick', 'Verify build')
+  await waitForEnd(card.id)
+  const backPrompt = read('prompt.txt')
+  const backArgs = read('arguments.txt')
+  expect(backPrompt).toContain('Previous agent: gemini')
+  expect(backPrompt).toContain('Verify build')
+  expect(backArgs).toContain(`Read(/${extraRead})`)
+  expect(board.getSessions(card.id)).toHaveLength(3)
+
+  // Hand off within the same provider ("quick" -> "quick") carries over command permissions too and keeps them on reply.
+  const latestBeforeSame = db.getLatestSession(card.id)!
+  db.addApprovedRequest(latestBeforeSame.id, 'Demo', { action: 'command', target: 'npm run lint' })
+  await board.handoff(card.id, 'quick', 'Continue same provider')
+  await waitForEnd(card.id)
+  expect(read('arguments.txt')).toContain('Bash(npm run lint)')
+
+  await board.reply(card.id, 'One more step')
+  await waitForEnd(card.id)
+  expect(read('arguments.txt')).toContain('Bash(npm run lint)')
+
+  // Handing off a running card stops the running agent first, then starts the new agent.
+  await board.start(card.id, 'slow')
+  await waitFor(() => existsSync(join(root, 'child.txt')))
+  await board.handoff(card.id, 'quick', 'Take over from slow')
+  await waitForEnd(card.id)
+  expect(read('prompt.txt')).toContain('Previous agent: slow')
+  expect(read('prompt.txt')).toContain('Session ended as: stopped')
+  expect(read('prompt.txt')).toContain('Take over from slow')
+
+  // Handing off a cardless agentsFiles session preserves its folder and access mode.
+  const mainFolder = join(root, 'main')
+  mkdirSync(mainFolder, { recursive: true })
+  const agentsCard = await board.startNew({ agentId: 'quick', prompt: 'Update notes', folder: null, access: 'agentsFiles' })
+  await waitForEnd(agentsCard)
+  await board.handoff(agentsCard, 'gemini', 'Continue updating notes')
+  await waitForEnd(agentsCard)
+  expect(db.getLatestSession(agentsCard)?.access).toBe('agentsFiles')
+  expect(db.getLatestSession(agentsCard)?.folder).toBe(mainFolder)
+  expect(read('arguments.txt')).toContain('Files only.')
+  expect(read('arguments.txt')).toContain('Continue updating notes')
+
+  // Archived card cannot be handed off.
+  board.setArchived(card.id, true)
+  await refused('cardArchived', () => board.handoff(card.id, 'quick'))
+})
+
+test('orchestrator includes handoff summary when reassigning a failed task to another agent', async () => {
+  const code = join(root, 'projects/OrchHandoff')
+  mkdirSync(code, { recursive: true })
+  writeNotes('Projects/Demo/MEMORY.md', `Proje klasörü: ${code}\n`)
+  const card = board.create(todo(), { title: 'Alpha', description: 'Build feature' })
+
+  await board.orchestrate(card.id)
+  await waitFor(() => existsSync(join(root, 'boss.prompt')))
+
+  // First assignment fails.
+  writeFileSync(join(root, 'fail'), '')
+  board.orchestrator.callTool(todo(), 'assign_task', { task: card.id, agent: 'worker', access: 'project' })
+  writeFileSync(join(root, 'boss.end'), '')
+  await waitFor(() => existsSync(join(root, 'A.prompt')))
+  writeFileSync(join(root, 'A.end'), '')
+  await waitFor(() => board.orchestrator.describe()[0]?.isBusy === true && read('boss.turns').trim().split('\n').length >= 2)
+
+  // Reassign the failed task; the new worker receives the previous session's handoff summary.
+  board.orchestrator.callTool(todo(), 'assign_task', { task: card.id, agent: 'worker', access: 'project', instructions: 'Try again cleanly' })
+  writeFileSync(join(root, 'boss.end'), '')
+  await waitFor(() => read('A.prompt').includes('Handoff from a previous session on this card:'))
+  const secondPrompt = read('A.prompt')
+  expect(secondPrompt).toContain('Previous agent: worker')
+  expect(secondPrompt).toContain('Session ended as: failed (broken)')
+  expect(secondPrompt).toContain('Try again cleanly')
+
+  writeFileSync(join(root, 'A.end'), '')
+  await waitFor(() => read('boss.turns').trim().split('\n').length >= 3)
+  writeFileSync(join(root, 'boss.end'), '')
+  await waitFor(() => board.orchestrator.describe().length === 0)
+})
+
+test('changing the orchestrator model resumes a failed orchestrator turn with handoff context, even on the final turn', async () => {
+  const { call, orchestrate, end, endTurn } = useOrchestrator()
+  const a = createCode('A')
+
+  // Turn 1 on "boss" succeeds and assigns task A.
+  await orchestrate(a.id)
+  await call('assign_task', { task: a.id, agent: 'worker', access: 'project' })
+  await endTurn()
+  await expect.poll(() => exists('A.prompt')).toBe(true)
+
+  // Task A finishes, triggering the final orchestrator turn which fails (e.g. quota reached).
+  await end('A')
+  await expect.poll(() => read('boss.turns').trim().split('\n').length).toBe(2)
+  writeFileSync(join(root, 'boss.fail'), '')
+  writeFileSync(join(root, 'boss.end'), '')
+
+  // Even though all tasks are done, the failed orchestrator stays open with its unprocessed news.
+  const bossCard = board.getCards().find((x) => x.orchestrates === todo())!
+  await expect.poll(() => db.getLatestSession(bossCard.id)?.state).toBe('failed')
+  await expect.poll(() => board.orchestrator.describe()[0]?.isBusy).toBe(false)
+
+  // Switching the orchestrator model in Settings wakes it immediately on the new model with handoff context.
+  board.setOrchestrator(todo(), 'gemini')
+  await expect.poll(() => board.orchestrator.describe()).toEqual([])
+  const geminiArgs = read('arguments.txt')
+  expect(geminiArgs).toContain('Handoff from a previous session on this card:')
+  expect(geminiArgs).toContain('Continue coordinating this project from where the previous orchestrator model stopped.')
+  expect(geminiArgs).toContain(`Task #${a.id} has ended (done)`)
+  expect(db.getLatestSession(bossCard.id)?.agentId).toBe('gemini')
+  expect(db.getLatestSession(bossCard.id)?.state).toBe('finished')
+})
+
+test('handing off an orchestrator card switches its model and keeps running sub-agents alive', async () => {
+  const { call, orchestrate, end, endTurn, getStates } = useOrchestrator()
+  const [a, b] = [createCode('A'), createCode('B')]
+
+  // Turn 1 assigns task A, which stays running.
+  await orchestrate(a.id)
+  await call('assign_task', { task: a.id, agent: 'worker', access: 'files', files: ['src/a'] })
+  await endTurn()
+  await expect.poll(() => exists('A.prompt')).toBe(true)
+
+  // Turn 2 is running on "boss" for task B; hand it off to "gemini" while A is still running.
+  await orchestrate(b.id)
+  const bossCard = board.getCards().find((x) => x.orchestrates === todo())!
+  expect(board.orchestrator.describe()[0]?.isBusy).toBe(true)
+
+  await board.handoff(bossCard.id, 'gemini', 'Take over coordination')
+  expect(board.getSettings().orchestrator.agents[todo()]).toBe('gemini')
+  await expect.poll(() => db.getLatestSession(bossCard.id)?.state).toBe('finished')
+
+  // Sub-agent A was not stopped by the orchestrator handoff.
+  expect(getStates()).toEqual(['running', 'new'])
+  expect(runner.isRunning(a.id)).toBe(true)
+  const geminiArgs = read('arguments.txt')
+  expect(geminiArgs).toContain('Handoff from a previous session on this card:')
+  expect(geminiArgs).toContain('Take over coordination')
+  expect(geminiArgs).toContain(`New task: #${b.id}.`)
+
+  await end('A')
+  await board.stop(bossCard.id)
+  expect(board.orchestrator.describe()).toEqual([])
+})

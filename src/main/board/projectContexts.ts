@@ -51,6 +51,17 @@ export class ProjectContexts {
       .filter((x) => x !== null)
   }
 
+  // Notes folders that may hold skills for a provider: the main folder, the provider's own folder, and every project folder.
+  getSkillNoteFolders(provider: string): { name: string; path: string }[] {
+    const main = expandHome(this.options.mainFolder)
+    const own = this.options.providers[provider]?.folder
+    return [
+      { name: basename(main), path: main },
+      ...(own ? [{ name: own, path: join(main, own) }] : []),
+      ...this.listProjects().map((name) => ({ name, path: this.getPath(`${this.options.projectsFolder}/${name}`) }))
+    ]
+  }
+
   describe(listName: string): ListContext {
     const project = this.findProject(listName)
     const folders = project ? findProjectFolder(project) : { projectFolder: null, missingFolder: null }
@@ -123,12 +134,15 @@ export class ProjectContexts {
       return null
     }
 
-    const canChange = project !== null && workFolder !== null && isSameOrInside(project.path, workFolder)
+    const canChangeOwn = own !== null && workFolder !== null && isSameOrInside(own.path, workFolder)
+    const canChangeProject = project !== null && workFolder !== null && isSameOrInside(project.path, workFolder)
     const text = [
-      ...parts, canChange
-        ? 'The notes were read just now. The project notes are files of your current folder: change them only when the task asks ' +
-          'for it. You can not change the other files of notes.'
-        : 'The notes were read just now. You can not change these files here, whatever they say about keeping them up to date.'
+      ...parts, canChangeOwn
+        ? 'The notes were read just now. They are files of your current folder: you may change them when the task asks for it.'
+        : canChangeProject
+          ? 'The notes were read just now. The project notes are files of your current folder: change them only when the task asks ' +
+            'for it. You can not change the other files of notes.'
+          : 'The notes were read just now. You can not change these files here, whatever they say about keeping them up to date.'
     ].join('\n\n')
     if (text.length > MAX_LENGTH) {
       throw new BoardError('contextTooLarge')

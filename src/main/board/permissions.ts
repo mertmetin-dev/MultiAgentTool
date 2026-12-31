@@ -1,6 +1,8 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import type { GitPermission, PermissionChoice, Permissions, ProjectPermissions } from '../../shared/types'
-import { get, getText, isObject } from '../agents/json'
+import { dirname } from 'node:path'
+import type { GitPermission, PermissionChoice, PermissionRequest, Permissions, ProjectPermissions } from '../../shared/types'
+import { get, getList, getText, isObject } from '../agents/json'
+import { isSameRequest } from './permissionRequests'
 
 const GENERAL_NAMES: (keyof Permissions)[] = ['deleteFiles', 'commit', 'push', 'publishArtifacts']
 const PROJECT_NAMES: GitPermission[] = ['commit', 'push']
@@ -12,6 +14,11 @@ export class PermissionStore {
 
   constructor(file: string) {
     this.file = file
+  }
+
+  // The data folder of the app.
+  get folder(): string {
+    return dirname(this.file)
   }
 
   // Everything is blocked, unless the file clearly says that it is open.
@@ -45,7 +52,7 @@ export class PermissionStore {
     const saved = this.load()
     const permissions = readGeneral(saved)
     if (Object.hasOwn(permissions, name)) {
-      this.save({ ...permissions, [name]: isOpen === true }, readSavedProjects(saved))
+      this.save({ ...permissions, [name]: isOpen === true }, readSavedProjects(saved), readSavedRequests(saved))
     }
   }
 
@@ -57,22 +64,55 @@ export class PermissionStore {
     const saved = this.load()
     const projects = readSavedProjects(saved)
     const current = projects[listId] ?? { commit: 'inherit', push: 'inherit' }
-    this.save(readGeneral(saved), { ...projects, [listId]: { ...current, [name]: choice } })
+    this.save(readGeneral(saved), { ...projects, [listId]: { ...current, [name]: choice } }, readSavedRequests(saved))
+  }
+
+  // What the user always allows for the cards of a list. Whether it still counts is checked when it is applied.
+  readAlways(listId: number): PermissionRequest[] {
+    return readSavedRequests(this.load())[listId] ?? []
+  }
+
+  addAlways(listId: number, { action, target }: PermissionRequest): void {
+    const saved = this.load()
+    const requests = readSavedRequests(saved)
+    const current = requests[listId] ?? []
+    if (!current.some((x) => isSameRequest(x, { action, target }))) {
+      this.save(readGeneral(saved), readSavedProjects(saved), { ...requests, [listId]: [...current, { action, target }] })
+    }
+  }
+
+  removeAlways(listId: number, request: PermissionRequest): void {
+    const saved = this.load()
+    const requests = readSavedRequests(saved)
+    const current = requests[listId] ?? []
+    const left = current.filter((x) => !isSameRequest(x, request))
+    if (left.length < current.length) {
+      this.save(readGeneral(saved), readSavedProjects(saved), { ...requests, [listId]: left })
+    }
   }
 
   removeProject(listId: number): void {
     const saved = this.load()
     const projects = readSavedProjects(saved)
-    if (Object.hasOwn(projects, listId)) {
-      const { [listId]: _, ...rest } = projects
-      this.save(readGeneral(saved), rest)
+    const requests = readSavedRequests(saved)
+    if (Object.hasOwn(projects, listId) || Object.hasOwn(requests, listId)) {
+      const { [listId]: _, ...otherProjects } = projects
+      const { [listId]: __, ...otherRequests } = requests
+      this.save(readGeneral(saved), otherProjects, otherRequests)
     }
   }
 
-  private save(permissions: Permissions, projects: Record<number, ProjectPermissions>): void {
+  private save(
+    permissions: Permissions, projects: Record<number, ProjectPermissions>, requests: Record<number, PermissionRequest[]>
+  ): void {
     const savedProjects = Object.fromEntries(
       Object.entries(projects).filter(([, x]) => x.commit !== 'inherit' || x.push !== 'inherit'))
-    const content = Object.keys(savedProjects).length > 0 ? { ...permissions, projects: savedProjects } : permissions
+    const savedRequests = Object.fromEntries(Object.entries(requests).filter(([, x]) => x.length > 0))
+    const content = {
+      ...permissions,
+      ...(Object.keys(savedProjects).length > 0 && { projects: savedProjects }),
+      ...(Object.keys(savedRequests).length > 0 && { always: savedRequests })
+    }
     const draft = `${this.file}.new`
     writeFileSync(draft, `${JSON.stringify(content, null, 2)}\n`, { mode: 0o600 })
     renameSync(draft, this.file)
@@ -95,21 +135,35 @@ function readGeneral(saved: Record<string, unknown> | undefined): Permissions {
 }
 
 function readSavedProjects(saved: Record<string, unknown> | undefined): Record<number, ProjectPermissions> {
-  const projects = get(saved, 'projects')
-  if (!isObject(projects)) {
-    return {}
-  }
-
-  return Object.fromEntries(Object.entries(projects).flatMap(([key, value]): [number, ProjectPermissions][] => {
-    const id = Number(key)
-    if (!Number.isInteger(id) || id <= 0 || String(id) !== key) {
-      return []
-    }
-
+  return Object.fromEntries(getListEntries(get(saved, 'projects')).flatMap(([id, value]): [number, ProjectPermissions][] => {
     const commit = readChoice(getText(value, 'commit'))
     const push = readChoice(getText(value, 'push'))
     return commit === 'inherit' && push === 'inherit' ? [] : [[id, { commit, push }]]
   }))
+}
+
+function readSavedRequests(saved: Record<string, unknown> | undefined): Record<number, PermissionRequest[]> {
+  const always = get(saved, 'always')
+  return Object.fromEntries(getListEntries(always).flatMap(([id]): [number, PermissionRequest[]][] => {
+    const requests = getList(always, String(id)).flatMap((x): PermissionRequest[] => {
+      const action = getText(x, 'action')
+      const target = getText(x, 'target')
+      return (action === 'command' || action === 'read' || action === 'write') && target ? [{ action, target }] : []
+    })
+    return requests.length > 0 ? [[id, requests]] : []
+  }))
+}
+
+// The entries of an object that is keyed by list ids.
+function getListEntries(value: unknown): [number, unknown][] {
+  if (!isObject(value)) {
+    return []
+  }
+
+  return Object.entries(value).flatMap(([key, entry]): [number, unknown][] => {
+    const id = Number(key)
+    return Number.isInteger(id) && id > 0 && String(id) === key ? [[id, entry]] : []
+  })
 }
 
 function isValidGeneral(value: unknown): value is Record<string, unknown> {

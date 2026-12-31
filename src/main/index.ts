@@ -1,15 +1,15 @@
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron'
-import type {
-  AppearanceSettings, BoardApi, BoardEvent, BoardSnapshot, CardInput, Effort, GitPermission, ListColor, PermissionChoice, Permissions,
-  Result, SessionInput
-} from '../shared/types'
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, nativeTheme, shell } from 'electron'
+import type { BoardEvent } from '../shared/types'
 import { antigravityProvider } from './agents/antigravity'
 import { claudeProvider } from './agents/claude'
 import { type AgentOptions, loadAgentOptions } from './agents/options'
+import { EventPublisher, type Operation, type Operations, type RemoteBoard, runOperation, runRemoteOperation } from './api'
 import { AgentRunner } from './board/agentRunner'
 import { AppearanceStore } from './board/appearanceStore'
 import { AppFolders } from './board/appFolders'
+import { ALLOWED_ATTACHMENT_EXTENSIONS, AttachmentStore } from './board/attachments'
 import { BoardError } from './board/boardError'
 import { BoardService } from './board/boardService'
 import { BoardTools } from './board/boardTools'
@@ -20,6 +20,9 @@ import { EffortStore } from './board/effortStore'
 import { OrchestratorStore } from './board/orchestratorStore'
 import { PermissionStore } from './board/permissions'
 import { ProjectContexts } from './board/projectContexts'
+import { advertise } from './remote/advertiser'
+import { RemoteServer } from './remote/remoteServer'
+import { RemoteStore } from './remote/remoteStore'
 import { openWhenEnded, Updater } from './updater'
 
 // Set while building, see electron.vite.config.mts.
@@ -28,6 +31,9 @@ declare const __SOURCE_FOLDER__: string
 const STOP_TIMEOUT = 5000
 
 let window: BrowserWindow | null = null
+
+const events = new EventPublisher()
+events.subscribe(sendToWindow)
 
 // Lets a test run use its own data instead of the user's board.
 if (process.env.MULTIAGENTTOOL_DATA) {
@@ -64,12 +70,15 @@ async function start(): Promise<void> {
       }
     })
     const runner = new AgentRunner(
-      db, options, { claude: claudeProvider, antigravity: antigravityProvider }, folders, tools, connections, publish)
+      db, options, { claude: claudeProvider, antigravity: antigravityProvider }, folders, tools, connections, events.publish)
     const contexts = new ProjectContexts(options)
     const appearance = new AppearanceStore(folders.appearance)
+    const attachments = new AttachmentStore(folders)
+    const remoteStore = new RemoteStore(folders.remote)
     const board = new BoardService(
       db, runner, options, contexts, connections, new PermissionStore(folders.permissions),
-      new OrchestratorStore(folders.orchestrator, options), new EffortStore(folders.efforts, options), appearance, publish)
+      new OrchestratorStore(folders.orchestrator, options), new EffortStore(folders.efforts, options), appearance, attachments, events.publish,
+      () => remoteStore.data.allowsBuilds)
 
     nativeTheme.themeSource = appearance.read().theme
     await tools.open()
@@ -88,10 +97,38 @@ async function start(): Promise<void> {
         openWhenEnded(path)
         app.quit()
       },
-      publish: (update) => publish({ type: 'update', update })
+      publish: (update) => events.publish({ type: 'update', update })
     })
     app.on('will-quit', () => updater.stop())
-    registerApi(board, options, contexts, updater)
+    const remoteBoard: RemoteBoard = {
+      getApproval: (id) => board.getRemoteApproval(id),
+      isRemoteCard: (cardId) => board.isRemoteCard(cardId),
+      canStart: (cardId) => board.canStartRemotely(cardId),
+      canAllowAlways: (decisionId) => board.getRemoteApproval(decisionId) === 'listRequest'
+    }
+    const remote = new RemoteServer({
+      store: remoteStore,
+      run: (name, values) => runRemoteOperation(remoteOperations, remoteBoard, name, values),
+      scope: remoteBoard,
+      subscribe: (receiver) => events.subscribe(receiver),
+      publish: (state) => events.publish({ type: 'remote', remote: state }),
+      advertise
+    })
+    const operations = createOperations(board, options, contexts, updater, remote)
+    // What the phone asks for is marked, which limits what its agents may run.
+    const remoteOperations: Operations = {
+      ...operations,
+      start: (cardId, agentId, note) => board.start(cardId, agentId, note, true),
+      handoff: (cardId, agentId, note) => board.handoff(cardId, agentId, note, true),
+      orchestrate: (cardId, note) => board.orchestrate(cardId, note, true),
+      startInList: (listId, agentId, prompt) => board.startInList(listId, agentId, prompt, true),
+      reply: (cardId, text) => board.reply(cardId, text, true)
+    }
+    registerApi(operations)
+    // Does nothing unless the user turned it on. A failure is shown in the settings.
+    void remote.open()
+    // Before the agents are stopped, so the phone does not start another one meanwhile.
+    app.on('before-quit', () => void remote.close())
     // The notes and the settings may have been changed in another program.
     app.on('browser-window-focus', () => {
       nativeTheme.themeSource = appearance.read().theme
@@ -111,7 +148,7 @@ async function start(): Promise<void> {
   createWindow()
 }
 
-function publish(event: BoardEvent): void {
+function sendToWindow(event: BoardEvent): void {
   if (window && !window.isDestroyed()) {
     window.webContents.send('event', event)
   }
@@ -149,71 +186,130 @@ function createWindow(): void {
   }
 }
 
-function registerApi(board: BoardService, options: AgentOptions, contexts: ProjectContexts, updater: Updater): void {
-  handle('installUpdate', () => updater.install())
-  handle('load', (): BoardSnapshot => ({
-    update: updater.getState(),
-    lists: board.getLists(),
-    agents: options.list.map(({ id, name, provider, efforts }) => ({
-      id, name, provider: options.providers[provider].name, color: options.providers[provider].color, efforts
-    })),
-    projects: board.getProjects(),
-    listNames: contexts.getProjects(),
-    cards: board.getCards(),
-    orchestrations: board.orchestrator.describe(),
-    settings: board.getSettings()
-  }))
-  handle('getSessions', (cardId: number) => board.getSessions(cardId))
-  handle('addList', (name: string, createFolder: boolean) => board.addList(name, createFolder))
-  handle('renameList', (listId: number, name: string) => board.renameList(listId, name))
-  handle('setListColor', (listId: number, color: ListColor | null) => board.setListColor(listId, color))
-  handle('moveList', (listId: number, index: number) => board.moveList(listId, index))
-  handle('removeList', (listId: number) => board.removeList(listId))
-  handle('create', (listId: number, title: string) => void board.create(listId, { title, description: '' }))
-  handle('update', (cardId: number, input: CardInput) => board.update(cardId, input))
-  handle('remove', (cardId: number) => board.remove(cardId))
-  handle('move', (cardId: number, listId: number, index: number) => board.move(cardId, listId, index))
-  handle('setDone', (cardId: number, isDone: boolean) => board.setDone(cardId, isDone))
-  handle('setArchived', (cardId: number, isArchived: boolean) => board.setArchived(cardId, isArchived))
-  handle('archiveDone', (listId: number) => board.archiveDone(listId))
-  handle('start', (cardId: number, agentId: string, note: string) => board.start(cardId, agentId, note))
-  handle('orchestrate', (cardId: number, note: string) => board.orchestrate(cardId, note))
-  handle('startNew', (input: SessionInput) => board.startNew(input))
-  handle('reply', (cardId: number, text: string) => board.reply(cardId, text))
-  handle('stop', (cardId: number) => board.stop(cardId))
-  handle('decide', (decisionId: number, isApproved: boolean) => board.decide(decisionId, isApproved))
-  handle('setAppearance', (change: Partial<AppearanceSettings>) => {
-    nativeTheme.themeSource = board.setAppearance(change).theme
-  })
-  handle('setPermission', (name: keyof Permissions, isOpen: boolean) => board.setPermission(name, isOpen))
-  handle('setProjectPermission', (listId: number, name: GitPermission, choice: PermissionChoice) =>
-    board.setProjectPermission(listId, name, choice))
-  handle('setEffort', (agentId: string, effort: Effort) => board.setEffort(agentId, effort))
-  handle('setTool', (server: string, tool: string, isOpen: boolean) => board.setTool(server, tool, isOpen))
-  handle('refreshQuotas', () => board.refreshQuotas())
-  handle('setOrchestrator',(listId: number, agentId: string) => board.setOrchestrator(listId, agentId))
-  handle('setMaxAgents', (count: number) => board.setMaxAgents(count))
-  handle('pickFolder', async () => {
-    const result = await dialog.showOpenDialog(window!, { properties: ['openDirectory', 'createDirectory'] })
-    return result.filePaths[0] ?? null
-  })
-}
-
-function handle<Arguments extends never[], Value>(
-  name: keyof BoardApi, action: (...values: Arguments) => Value | Promise<Value>
-): void {
-  ipcMain.handle(name, async (_, ...values): Promise<Result<Value>> => {
-    try {
-      return { ok: true, value: await action(...(values as Arguments)) }
-    } catch (error) {
-      if (error instanceof BoardError) {
-        return { ok: false, code: error.code, message: error.message }
+function createOperations(
+  board: BoardService, options: AgentOptions, contexts: ProjectContexts, updater: Updater, remote: RemoteServer
+): Operations {
+  return {
+    installUpdate: () => updater.install(),
+    setRemoteEnabled: (isEnabled) => remote.setEnabled(isEnabled),
+    setRemoteBuilds: (isAllowed) => remote.setBuilds(isAllowed),
+    trustNetwork: (id) => remote.trustNetwork(id),
+    distrustNetwork: (id) => remote.distrustNetwork(id),
+    openPairing: () => remote.openPairing(),
+    closePairing: () => remote.closePairing(),
+    unpair: () => remote.unpair(),
+    load: () => ({
+      update: updater.getState(),
+      remote: remote.getState(),
+      lists: board.getLists(),
+      agents: options.list.map(({ id, name, provider, efforts, quotaGroup }) => ({
+        id, name, provider: options.providers[provider].name, color: options.providers[provider].color, efforts, quotaGroup
+      })),
+      projects: board.getProjects(),
+      listNames: contexts.getProjects(),
+      cards: board.getCards(),
+      orchestrations: board.orchestrator.describe(),
+      settings: board.getSettings()
+    }),
+    getSessions: (cardId) => board.getSessions(cardId),
+    addList: (name, createFolder) => board.addList(name, createFolder),
+    renameList: (listId, name) => board.renameList(listId, name),
+    setListColor: (listId, color) => board.setListColor(listId, color),
+    setListHidden: (listId, isHidden) => board.setListHidden(listId, isHidden),
+    moveList: (listId, index) => board.moveList(listId, index),
+    removeList: (listId) => board.removeList(listId),
+    create: (listId, title) => void board.create(listId, { title, description: '' }),
+    update: (cardId, input) => board.update(cardId, input),
+    editText: (cardId, title, description) => board.editText(cardId, title, description),
+    remove: (cardId) => board.remove(cardId),
+    removeSession: (sessionId) => board.removeSession(sessionId),
+    move: (cardId, listId, index) => board.move(cardId, listId, index),
+    setDone: (cardId, isDone) => board.setDone(cardId, isDone),
+    setArchived: (cardId, isArchived) => board.setArchived(cardId, isArchived),
+    archiveDone: (listId) => board.archiveDone(listId),
+    start: (cardId, agentId, note) => board.start(cardId, agentId, note),
+    handoff: (cardId, agentId, note) => board.handoff(cardId, agentId, note),
+    orchestrate: (cardId, note) => board.orchestrate(cardId, note),
+    startNew: (input) => board.startNew(input),
+    startInList: (listId, agentId, prompt) => board.startInList(listId, agentId, prompt),
+    reply: (cardId, text) => board.reply(cardId, text, false),
+    stop: (cardId) => board.stop(cardId),
+    decide: (decisionId, isApproved) => board.decide(decisionId, isApproved),
+    allowAlways: (decisionId) => board.allowAlways(decisionId),
+    removeAlways: (listId, permission) => board.removeAlways(listId, permission),
+    setAppearance: (change) => {
+      nativeTheme.themeSource = board.setAppearance(change).theme
+    },
+    setPermission: (name, isOpen) => board.setPermission(name, isOpen),
+    setProjectPermission: (listId, name, choice) => board.setProjectPermission(listId, name, choice),
+    setEffort: (agentId, effort) => board.setEffort(agentId, effort),
+    setTool: (server, tool, isOpen) => board.setTool(server, tool, isOpen),
+    refreshQuotas: () => board.refreshQuotas(),
+    getSkills: () => board.getSkills(),
+    setOrchestrator: (listId, agentId) => board.setOrchestrator(listId, agentId),
+    setMaxAgents: (count) => board.setMaxAgents(count),
+    pickFolder: async () => {
+      const result = await dialog.showOpenDialog(window!, { properties: ['openDirectory', 'createDirectory'] })
+      return result.filePaths[0] ?? null
+    },
+    pickAttachments: async (cardId) => {
+      const result = await dialog.showOpenDialog(window!, {
+        properties: ['openFile', 'multiSelections'],
+        filters: [{ name: 'Dosyalar', extensions: ALLOWED_ATTACHMENT_EXTENSIONS }]
+      })
+      return result.canceled || result.filePaths.length === 0 ? [] : board.addAttachments(cardId, result.filePaths)
+    },
+    addAttachments: (cardId, paths) => board.addAttachments(cardId, paths),
+    removeAttachment: (attachmentId) => board.removeAttachment(attachmentId),
+    openAttachment: async (attachmentId) => {
+      const { path } = board.getAttachmentFile(attachmentId)
+      const error = await shell.openPath(path)
+      if (error) {
+        throw new BoardError('attachmentFailed')
+      }
+    },
+    getAttachmentThumbnail: (attachmentId) => {
+      const { path, mimeType, isImage, size } = board.getAttachmentFile(attachmentId)
+      return isImage ? encodeImageDataUrl(path, mimeType, size, 160, 5 * 1024 * 1024) : null
+    },
+    getStepImage: (cardId, imageId) => {
+      const file = board.getStepImageFile(cardId, imageId)
+      return file ? encodeImageDataUrl(file.path, file.mimeType, file.size, 1600, 8 * 1024 * 1024) : null
+    },
+    openStepImage: async (cardId, imageId) => {
+      const file = board.getStepImageFile(cardId, imageId)
+      if (!file) {
+        throw new BoardError('attachmentNotFound')
       }
 
-      console.error(`${name} failed`, error)
-      return { ok: false, message: error instanceof Error ? error.message : String(error) }
+      const error = await shell.openPath(file.path)
+      if (error) {
+        throw new BoardError('attachmentFailed')
+      }
     }
-  })
+  }
+}
+
+function encodeImageDataUrl(path: string, mimeType: string, size: number, maxWidth: number, maxFallbackBytes: number): string | null {
+  const image = nativeImage.createFromPath(path)
+  if (!image.isEmpty()) {
+    const { width } = image.getSize()
+    return (width > maxWidth ? image.resize({ width: maxWidth }) : image).toDataURL()
+  }
+
+  // Fallback for formats such as WebP or GIF when nativeImage does not decode them.
+  if (size <= maxFallbackBytes) {
+    return `data:${mimeType};base64,${readFileSync(path).toString('base64')}`
+  }
+
+  return null
+}
+
+// The window may use every operation.
+function registerApi(operations: Operations): void {
+  for (const name of Object.keys(operations) as Operation[]) {
+    ipcMain.handle(name, (_, ...values) => runOperation(operations, name, values))
+  }
 }
 
 function stopAgentsOnQuit(runner: AgentRunner): void {
