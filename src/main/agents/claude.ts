@@ -26,6 +26,17 @@ export const claudeProvider: AgentProvider = {
   getArguments: (request, options) => {
     // Without arguments of their own, the folders would be open for changes as well.
     const readable = options.readArgs ? (request.readable ?? []) : []
+    const isFull = request.agentsAccess === 'agentsFull' && options.fullArgs !== undefined
+    const attachmentFolder = request.attachmentFolder && !UNSAFE_RULE_PATH.test(request.attachmentFolder)
+      ? request.attachmentFolder : null
+    const baseArgs = isFull ? options.fullArgs! : readable.length > 0 ? options.readArgs! : options.codeArgs
+    const permissionRules = isFull
+      ? (options.codePermissions?.publishArtifacts
+          ? [request.permissions.publishArtifacts
+              ? options.codePermissions.publishArtifacts.open
+              : options.codePermissions.publishArtifacts.blocked]
+          : [])
+      : getPermissionRules(request, options)
     return [
       '-p', '--model', request.model, ...(request.effort ? ['--effort', request.effort] : []), '--output-format', 'stream-json', '--verbose',
       '--forward-subagent-text', '--strict-mcp-config',
@@ -37,15 +48,18 @@ export const claudeProvider: AgentProvider = {
         }
       }),
       ...readable.flatMap((x) => ['--add-dir', x]),
-      ...getToolArguments(request, readable.length > 0 ? options.readArgs! : options.codeArgs),
+      ...(attachmentFolder ? ['--add-dir', attachmentFolder] : []),
+      ...getToolArguments(request, baseArgs),
       ...getReadPermissions(readable, options),
-      ...getPermissionRules(request, options).flatMap(({ allow, deny }) => [
+      ...permissionRules.flatMap(({ allow, deny }) => [
         ...(allow.length > 0 ? ['--allowedTools', allow.join(',')] : []),
         ...(deny.length > 0 ? ['--disallowedTools', deny.join(',')] : [])
       ]),
       ...getServerPermissions(request),
-      ...getGranted(request),
+      ...getExtraSettings(request, attachmentFolder),
       ...getLimits(request, options),
+      // With these options of git, reading commands write files or run programs.
+      ...(request.isRemoteLimited ? ['--disallowedTools', ...options.limits.builds, 'Bash(git * --ou*)', 'Bash(git * --ext*)'] : []),
       ...(request.externalId === null ? [] : ['--resume', request.externalId])
     ]
   },
@@ -176,13 +190,26 @@ function getServerPermissions({ servers, closedTools }: AgentRequest): string[] 
 }
 
 // As settings, because a list in the arguments is split at commas. A rule without a wildcard opens exactly one command.
-function getGranted({ granted = [] }: AgentRequest): string[] {
-  const allow = granted.flatMap(({ action, target }) => {
-    const tool = action === 'read' ? 'Read' : 'Edit'
-    // The second slash marks a path that starts at the root of the disk.
-    return action === 'command' ? [`Bash(${target})`] : [`${tool}(/${target})`, `${tool}(/${target}/**)`]
-  })
-  return allow.length === 0 ? [] : ['--settings', JSON.stringify({ permissions: { allow } })]
+function getExtraSettings({ granted = [] }: AgentRequest, attachmentFolder: string | null): string[] {
+  const allow = [
+    ...granted.flatMap(({ action, target }) => {
+      const tool = action === 'read' ? 'Read' : 'Edit'
+      // The second slash marks a path that starts at the root of the disk.
+      return action === 'command' ? [`Bash(${target})`] : [`${tool}(/${target})`, `${tool}(/${target}/**)`]
+    }),
+    ...(attachmentFolder ? [`Read(/${attachmentFolder}/**)`] : [])
+  ]
+  const deny = attachmentFolder ? [`Edit(/${attachmentFolder}/**)`, `Write(/${attachmentFolder}/**)`] : []
+  if (allow.length === 0 && deny.length === 0) {
+    return []
+  }
+
+  return ['--settings', JSON.stringify({
+    permissions: {
+      ...(allow.length > 0 && { allow }),
+      ...(deny.length > 0 && { deny })
+    }
+  })]
 }
 
 // The mode in the arguments refuses every change that is not allowed here.

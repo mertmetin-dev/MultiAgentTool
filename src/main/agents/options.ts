@@ -10,6 +10,8 @@ export interface AgentDefinition {
   model: string
   efforts?: Effort[]
   defaultEffort?: Effort
+  // Separate quota group inside the provider, when this agent does not share the provider's default limit.
+  quotaGroup?: string
   // What the model is good for, so an orchestrator can choose.
   description?: string
   // An orchestrator has to say why it takes this model, because it uses much of the quota.
@@ -33,13 +35,21 @@ export interface ProviderOptions {
   // How the provider is shown on the board.
   name: string
   color: string
+  // Display names of separate quota groups inside this provider, by group key.
+  quotaGroups?: Record<string, string>
   // Folder inside the main folder with notes only for agents of this provider.
   folder: string
+  // Global folders where skills of this provider live (<folder>/<skill>/SKILL.md).
+  skillFolders?: string[]
+  // Subfolders inside a project or notes folder where skills of this provider live.
+  projectSkillFolders?: string[]
   command: string
   codeArgs: string[]
   // Arguments instead of codeArgs for a session that may read the notes and the projects. They must not open changes
   // there.
   readArgs?: string[]
+  // Arguments instead of codeArgs for a session in the main folder where all files and commands run without permission.
+  fullArgs?: string[]
   // Permissions for such a session, when the tool takes them as settings. Used instead of codeRules.
   readRules?: Pick<PermissionRule, 'allow' | 'deny'>
   // Permissions for agents, when the tool takes them as settings instead of arguments.
@@ -52,6 +62,10 @@ export interface ProviderOptions {
   }
   // Added to the prompt instead of codeNote when a session may read the notes and the projects.
   readNote?: string
+  // Added to the prompt instead of codeNote for a session with full file access in the main folder.
+  agentsFilesNote?: string
+  // Added to the prompt instead of codeNote for a session with full file and command access in the main folder.
+  agentsFullNote?: string
   // Added to the prompt, for limits the tool does not explain to the agent itself.
   codeNote?: string
   // Added after codeNote when the agent can ask the user for more.

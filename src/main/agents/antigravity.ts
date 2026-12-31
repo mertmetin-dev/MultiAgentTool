@@ -12,8 +12,14 @@ import { addRules, getPermissionRules } from './rules'
 // The tool writes a file per MCP tool here, again in every run, for every server it reached.
 const REACHED_SERVERS = join(homedir(), '.gemini', 'antigravity-cli', 'mcp')
 
-// The quota shared by the Gemini models, with the names Claude uses for the same windows.
-const QUOTA_WINDOWS: Record<string, string | undefined> = { 'gemini-5h': 'five_hour', 'gemini-weekly': 'seven_day' }
+// The quotas of the Antigravity subscription, with the names Claude uses for the same windows.
+// Claude 5.5 models ("3p") have a quota group of their own, separate from the Gemini models.
+const QUOTA_WINDOWS: Record<string, { name: string; group?: string } | undefined> = {
+  'gemini-5h': { name: 'five_hour' },
+  'gemini-weekly': { name: 'seven_day' },
+  '3p-5h': { name: 'five_hour', group: 'claude' },
+  '3p-weekly': { name: 'seven_day', group: 'claude' }
+}
 const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/
 // Rules match the start of a command only, so anything may follow. With "--output" these could write any file.
 const GIT_CLOSED_COMMANDS = ['diff', 'log', 'show', 'add', 'commit', 'push']
@@ -24,6 +30,9 @@ export const antigravityProvider: AgentProvider = {
   getArguments: (request, options) => {
     // A folder that can not be named in a rule could not be protected from changes, so it is left out.
     const readable = options.readRules ? (request.readable ?? []).filter((x) => !/[()\p{Cc}]/u.test(x)) : []
+    const isFull = request.agentsAccess === 'agentsFull' && options.fullArgs !== undefined
+    const attachmentFolder = request.attachmentFolder && !/[()\p{Cc}]/u.test(request.attachmentFolder)
+      ? request.attachmentFolder : null
     return [
       '-p', addRules(request, options),
       '--model', getModel(request), '--output-format', 'stream-json', '--disable-slash-commands',
@@ -32,9 +41,12 @@ export const antigravityProvider: AgentProvider = {
       // Tool servers can only be given in a file. A folder of its own keeps that file out of the user's project.
       '--add-dir', request.setupFolder,
       ...readable.flatMap((x) => ['--add-dir', x]),
-      ...options.codeArgs,
-      ...(readable.length > 0 ? ['--settings', getReadSettings(readable, options)]
-        : options.codeRules ? ['--settings', getSettings(request, options)] : []),
+      ...(attachmentFolder ? ['--add-dir', attachmentFolder] : []),
+      ...(isFull ? options.fullArgs! : [
+        ...options.codeArgs,
+        ...(readable.length > 0 ? ['--settings', getReadSettings(readable, options, attachmentFolder)]
+          : options.codeRules ? ['--settings', getSettings(request, options, attachmentFolder)] : [])
+      ]),
       ...(request.externalId === null ? [] : ['--conversation', request.externalId])
     ]
   },
@@ -53,7 +65,7 @@ export const antigravityProvider: AgentProvider = {
 }
 
 // A tool that is denied by name only fails. Any other tool without permission would end the session without an answer.
-function getSettings(request: AgentRequest, options: ProviderOptions): string {
+function getSettings(request: AgentRequest, options: ProviderOptions, attachmentFolder: string | null): string {
   const toRules = (name: string, tools: string[]) => tools.map((x) => `mcp(${name}/${x})`)
   const rules = getPermissionRules(request, options)
   return JSON.stringify({
@@ -61,17 +73,20 @@ function getSettings(request: AgentRequest, options: ProviderOptions): string {
       allow: [
         ...options.codeRules!.allow, ...rules.flatMap((x) => x.allow), ...toRules(TOOL_SERVER, request.orchestratorTools),
         ...Object.entries(request.servers).flatMap(([name, x]) => toRules(name, x.allowedTools)),
-        ...(request.granted ?? []).map(({ action, target }) => `${action === 'command' ? action : `${action}_file`}(${target})`)
+        ...(request.granted ?? []).map(({ action, target }) => `${action === 'command' ? action : `${action}_file`}(${target})`),
+        ...(attachmentFolder ? [`read_file(${attachmentFolder})`] : [])
       ],
       deny: [
         ...options.codeRules!.deny, ...rules.flatMap((x) => x.deny), ...getLimits(request, options),
-        ...Object.entries(request.closedTools).flatMap(([name, x]) => toRules(name, x))
+        ...(request.isRemoteLimited ? getRemoteLimits(request, options) : []),
+        ...Object.entries(request.closedTools).flatMap(([name, x]) => toRules(name, x)),
+        ...(attachmentFolder ? [`write_file(${attachmentFolder})`] : [])
       ]
     }
   })
 }
 
-function getReadSettings(readable: string[], options: ProviderOptions): string {
+function getReadSettings(readable: string[], options: ProviderOptions, attachmentFolder: string | null): string {
   const safeGit = readable.filter((x) => !UNSAFE_RULE_PATH.test(x))
   const quote = (path: string) => (/\s/.test(path) ? `"${path}"` : path)
   return JSON.stringify({
@@ -79,11 +94,13 @@ function getReadSettings(readable: string[], options: ProviderOptions): string {
       allow: [
         ...options.readRules!.allow,
         ...readable.map((x) => `read_file(${x})`),
+        ...(attachmentFolder ? [`read_file(${attachmentFolder})`] : []),
         ...safeGit.map((x) => `command(git -C ${quote(x)} status)`)
       ],
       deny: [
         ...options.readRules!.deny,
         ...readable.map((x) => `write_file(${x})`),
+        ...(attachmentFolder ? [`write_file(${attachmentFolder})`] : []),
         ...safeGit.flatMap((x) => GIT_CLOSED_COMMANDS.map((command) => `command(git -C ${quote(x)} ${command})`)),
         ...options.limits.builds
       ]
@@ -100,6 +117,12 @@ function getLimits({ folder, writable, canBuild }: AgentRequest, { limits }: Pro
 
   const files = writable.length === 0 ? ['*'] : getOthers(folder, writable.map((x) => join(folder, x)))
   return [...files.map((x) => `write_file(${x})`), ...(canBuild ? [] : limits.builds)]
+}
+
+// Rules match the start of a command only, so the reading git commands are closed as a whole: with "--output" they
+// write any file. The folder of git holds programs that other git commands run.
+function getRemoteLimits({ folder }: AgentRequest, { limits }: ProviderOptions): string[] {
+  return [...limits.builds, 'command(git diff)', 'command(git log)', 'command(git show)', `write_file(${join(folder, '.git')})`]
 }
 
 // Everything in the folder that is not on the way to one of the paths.
@@ -236,7 +259,7 @@ export class AntigravityStreamParser implements AgentStreamParser {
   }
 }
 
-// The shape is not documented. The tool reports what is left, and also the quota of models this app does not use.
+// The shape is not documented. The tool reports what is left per quota group.
 function parseQuota(output: string): QuotaWindow[] {
   // Warnings can come before the JSON, and can have braces inside their lines.
   const root: unknown = JSON.parse(output.slice(Math.max(0, output.search(/^\{/m))))
@@ -244,9 +267,9 @@ function parseQuota(output: string): QuotaWindow[] {
     .flatMap((group) => getList(group, 'buckets'))
     .flatMap((bucket) => {
       const resets = getText(bucket, 'reset_time')
-      const name = QUOTA_WINDOWS[getText(bucket, 'id') ?? '']
-      return name !== undefined && typeof get(bucket, 'remaining_fraction') === 'number'
-        ? [{ name, utilization: 1 - getNumber(bucket, 'remaining_fraction'), ...(resets && { resets }) }]
+      const target = QUOTA_WINDOWS[getText(bucket, 'id') ?? '']
+      return target !== undefined && typeof get(bucket, 'remaining_fraction') === 'number'
+        ? [{ ...target, utilization: 1 - getNumber(bucket, 'remaining_fraction'), ...(resets && { resets }) }]
         : []
     })
 }

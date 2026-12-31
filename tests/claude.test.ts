@@ -167,3 +167,57 @@ test('the quota is read from the text of the usage command', () => {
   ])
   expect(claudeProvider.quota!.parse('{"result":"Something else"}')).toEqual([])
 })
+
+test('a card with attachments opens read-only access to its attachment folder only', () => {
+  const request: AgentRequest = {
+    model: 'test', prompt: 'Task', folder: '/project', externalId: null, tools: { url: 'http://127.0.0.1:1/mcp', token: 'secret' },
+    setupFolder: '/setup', servers: {}, closedTools: {}, permissions: { deleteFiles: false, commit: false, push: false, publishArtifacts: false },
+    writable: null, canBuild: false, orchestratorTools: [], attachmentFolder: '/data/attachments/7'
+  }
+  const list = claudeProvider.getArguments(request, options.providers.claude)
+  expect(list).toEqual(expect.arrayContaining(['--add-dir', '/data/attachments/7']))
+  // Code card stays in code mode (acceptEdits), not read-only mode.
+  expect(list).toContain('acceptEdits')
+  const settings = JSON.parse(list[list.indexOf('--settings') + 1]).permissions
+  expect(settings.allow).toContain('Read(//data/attachments/7/**)')
+  expect(settings.deny).toEqual(expect.arrayContaining(['Edit(//data/attachments/7/**)', 'Write(//data/attachments/7/**)']))
+})
+
+test('agentsFiles and agentsFull sessions get the right permission arguments and notes for Claude', () => {
+  const base: AgentRequest = {
+    model: 'test', prompt: 'Update notes', folder: '/Users/me/Agents', externalId: null,
+    tools: { url: 'http://127.0.0.1:1/mcp', token: 'secret' }, setupFolder: '/setup',
+    servers: {}, closedTools: {}, writable: null, canBuild: false, orchestratorTools: [],
+    permissions: { deleteFiles: true, commit: false, push: false, publishArtifacts: false }
+  }
+
+  const filesReq: AgentRequest = { ...base, agentsAccess: 'agentsFiles' }
+  const filesArgs = claudeProvider.getArguments(filesReq, options.providers.claude)
+  expect(filesArgs).toEqual(expect.arrayContaining(['--permission-mode', 'acceptEdits', '--permission-prompts', 'none']))
+  expect(filesArgs).not.toContain('dontAsk')
+  expect(filesArgs).not.toContain('--dangerously-skip-permissions')
+  expect(filesArgs.join(' ')).not.toContain('Bash(rm *)')
+  expect(filesArgs.join(' ')).not.toContain('Bash(rmdir *)')
+  expect(filesArgs).toEqual(expect.arrayContaining(['Bash(git -C *)', 'Bash(git commit *)', 'Bash(git push *)']))
+  const filesInput = claudeProvider.getInput(filesReq, options.providers.claude)
+  expect(filesInput).toContain('full file access inside the current folder')
+  expect(filesInput).not.toContain('only files you made in this session')
+  expect(filesInput).toContain('request_permission')
+
+  const fullReq: AgentRequest = {
+    ...base, agentsAccess: 'agentsFull',
+    permissions: { deleteFiles: true, commit: true, push: true, publishArtifacts: false }
+  }
+  const fullArgs = claudeProvider.getArguments(fullReq, options.providers.claude)
+  expect(fullArgs).toContain('--dangerously-skip-permissions')
+  expect(fullArgs).not.toContain('acceptEdits')
+  expect(fullArgs).not.toContain('dontAsk')
+  expect(fullArgs.join(' ')).not.toContain('Bash(rm *)')
+  expect(fullArgs.join(' ')).not.toContain('Bash(git commit *)')
+  expect(fullArgs.join(' ')).not.toContain('Bash(git push *)')
+  expect(fullArgs.join(' ')).not.toContain('Bash(git -C *)')
+  expect(fullArgs).toContain('Artifact,ArtifactComments,ArtifactData')
+  const fullInput = claudeProvider.getInput(fullReq, options.providers.claude)
+  expect(fullInput).toContain('full file and command permissions')
+  expect(fullInput).not.toContain('request_permission')
+})

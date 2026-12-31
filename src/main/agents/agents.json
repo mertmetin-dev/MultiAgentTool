@@ -68,6 +68,27 @@
       "efforts": ["low", "medium", "high", "xhigh"],
       "defaultEffort": "medium",
       "description": "Fast and light Gemini model, for small and clear work and for searching. Uses the least of the quota."
+    },
+    {
+      "id": "gemini-claude-opus",
+      "name": "Opus 5.5 (Gemini)",
+      "provider": "antigravity",
+      "model": "claude-opus-5-5-medium",
+      "efforts": ["low", "medium", "high"],
+      "defaultEffort": "medium",
+      "quotaGroup": "claude",
+      "description": "Claude Opus 5.5 via the Gemini subscription, for hard or large work. Lowest priority: use only when no other suitable agent can take the task (quota low or a task failed). Uses the most of its quota.",
+      "needsReason": true
+    },
+    {
+      "id": "gemini-claude-sonnet",
+      "name": "Sonnet 5.5 (Gemini)",
+      "provider": "antigravity",
+      "model": "claude-sonnet-5-5-medium",
+      "efforts": ["low", "medium", "high"],
+      "defaultEffort": "medium",
+      "quotaGroup": "claude",
+      "description": "Claude Sonnet 5.5 via the Gemini subscription, for everyday programming. Lowest priority: use only when no other suitable agent can take the task (quota low or a task failed)."
     }
   ],
   "providers": {
@@ -76,6 +97,12 @@
       "folder": "Claude",
       "color": "#D0673F",
       "command": "claude",
+      "skillFolders": [
+        "~/.claude/skills"
+      ],
+      "projectSkillFolders": [
+        ".claude/skills"
+      ],
       "readArgs": [
         "--permission-mode",
         "dontAsk",
@@ -98,11 +125,18 @@
         "--disallowedTools",
         "Bash(git -C *)"
       ],
+      "fullArgs": [
+        "--dangerously-skip-permissions",
+        "--tools",
+        "Read,Edit,Write,Grep,Glob,Bash,Agent,WebSearch,WebFetch"
+      ],
       "limits": {
         "args": ["--permission-mode", "dontAsk"],
         "builds": ["Bash(dotnet *)", "Bash(npm *)", "Bash(node *)"]
       },
       "readNote": "Rules of this session: nobody can answer permission prompts, so everything that is not open is refused. You can create and change files only in the current folder, which is empty and yours. The folders named above you can only read and search, never change or delete anything in them. Use Read, Grep and Glob for files. With Bash you may only run git -C <folder> status, log and show for those folders, and git -C <folder> diff alone or with --cached, HEAD or --stat, one by one, without variables, redirection or command substitution.",
+      "agentsFilesNote": "Rules of this session: nobody can answer permission prompts, so everything that is not open is refused. You have full file access inside the current folder: you may read, create, change and delete files there, including the note files. Commands stay restricted: with Bash you may read files, delete files inside the current folder with rm or rmdir, run git status, git diff, git log and git show without -C, and run dotnet build, dotnet test, npm test, npm run build and node --test. You can not commit or push. Run commands one by one, without variables or command substitution.",
+      "agentsFullNote": "Rules of this session: you are working in the user's Agents folder with full file and command permissions. You may read, create, change and delete files, including the note files, and run any command without permission prompts, including rm, git add, git commit and git push. Be careful with destructive or irreversible commands.",
       "codeNote": "Rules of this session: nobody can answer permission prompts, so everything that is not open is refused. Work only inside the current folder. With Bash you may read files, run git status, git diff, git log and git show without -C, and run dotnet build, dotnet test, npm test, npm run build and node --test. Run commands one by one, without variables or command substitution.",
       "askNote": "When the task needs a command, file or folder that is not open, do not give up and do not work around it: call request_permission. The user is asked in the app, and you are called again when it is open.",
       "codePermissions": {
@@ -128,7 +162,19 @@
       "name": "Gemini",
       "folder": "Gemini",
       "color": "#4C7DF0",
+      "quotaGroups": {
+        "claude": "Gemini (Claude 5.5)"
+      },
       "command": "agy",
+      "skillFolders": [
+        "~/.gemini/config/skills",
+        "~/.gemini/antigravity/skills",
+        "~/.agents/skills"
+      ],
+      "projectSkillFolders": [
+        ".agents/skills",
+        ".agent/skills"
+      ],
       "readRules": {
         "allow": [
           "read_url(*)",
@@ -162,6 +208,11 @@
         "--mode",
         "accept-edits",
         "--sandbox"
+      ],
+      "fullArgs": [
+        "--mode",
+        "auto",
+        "--dangerously-skip-permissions"
       ],
       "codeRules": {
         "allow": [
@@ -197,6 +248,8 @@
         "builds": ["command(dotnet build)", "command(dotnet test)", "command(npm test)", "command(npm run build)", "command(node --test)"]
       },
       "readNote": "Rules of this session: you can create and change files only in the current folder, which is empty and yours. The folders named above you can only read and search, never change or delete anything in them. The only command you may run is git -C <folder> status for those folders. Any other command is refused or ends the session, so read, list and search with your file tools. Git does not start in the sandbox, so run git commands with BypassSandbox set to true.",
+      "agentsFilesNote": "Rules of this session: you have full file access inside the current folder: you may read, create, change and delete files there, including the note files. You may run only the commands named here: ls, cat, head, tail, wc, grep, rm, rmdir, git status, git diff, git log, git show, dotnet build, dotnet test, npm test, npm run build, node --test. Only use rm and rmdir inside the current folder, and never use BypassSandbox for rm or rmdir. Any other command ends the session, so use your file tools instead. Git does not start in the sandbox, so run git commands with BypassSandbox set to true. You can not commit or push.",
+      "agentsFullNote": "Rules of this session: you are working in the user's Agents folder with full file and command permissions. You may read, create, change and delete files, including the note files, and run any command without permission prompts, including rm, git add, git commit and git push. Be careful with destructive or irreversible commands.",
       "codeNote": "Rules of this session: work only inside the current folder. You may run only the commands named here: ls, cat, head, tail, wc, grep, git status, git diff, git log, git show, dotnet build, dotnet test, npm test, npm run build, node --test. Any other command ends the session, so use your file tools instead. Git does not start in the sandbox, so run git commands with BypassSandbox set to true.",
       "askNote": "When the task needs a command, file or folder that is not open, do not give up, do not work around it and do not just try it: call request_permission first. The user is asked in the app, and you are called again when it is open.",
       "matchesCommandStart": true,

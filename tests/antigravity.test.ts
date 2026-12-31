@@ -129,7 +129,7 @@ test('a missing permission without an answer is a failure', () => {
   expect(parser.parse(result)).toEqual([])
 })
 
-test('the quota is what is used of the limits for Gemini models', () => {
+test('the quota is what is used of the limits for Gemini and Claude 5.5 models', () => {
   const { args, parse } = antigravityProvider.quota!
   expect(args).not.toContain('--disable-slash-commands')
   expect(parse(`warning: Invalid rules found:\n    • unsandboxed(print(f'{len(x)}'))\n${JSON.stringify({
@@ -139,10 +139,18 @@ test('the quota is what is used of the limits for Gemini models', () => {
         { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.75, reset_time: '2026-12-31T15:04:28Z' },
         { id: 'gemini-5h', window: '5h', remaining_fraction: 1 }
       ] },
-      { name: 'Claude and GPT models', buckets: [{ id: '3p-weekly', window: 'weekly', remaining_fraction: 0.5 }] }
+      { name: 'Claude and GPT models', buckets: [
+        { id: '3p-weekly', window: 'weekly', remaining_fraction: 0.5 },
+        { id: '3p-5h', window: '5h', remaining_fraction: 0.8, reset_time: '2026-12-30T00:01:41Z' }
+      ] }
     ] } }
-  })}`)).toEqual([{ name: 'seven_day', utilization: 0.25, resets: '2026-12-31T15:04:28Z' }, { name: 'five_hour', utilization: 0 }])
-  expect(parse('{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h"}]}]}}}')).toEqual([])
+  })}`)).toEqual([
+    { name: 'seven_day', utilization: 0.25, resets: '2026-12-31T15:04:28Z' },
+    { name: 'five_hour', utilization: 0 },
+    { name: 'seven_day', group: 'claude', utilization: 0.5 },
+    { name: 'five_hour', group: 'claude', utilization: 0.19999999999999996, resets: '2026-12-30T00:01:41Z' }
+  ])
+  expect(parse('{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h"},{"id":"3p-5h"}]}]}}}')).toEqual([])
 })
 
 test('a session with folders to read can not change them, and only asks git for the status', () => {
@@ -157,18 +165,24 @@ test('a session with folders to read can not change them, and only asks git for 
   expect(deny).toEqual(expect.arrayContaining(['write_file(/notes)', 'command(cat)', 'command(git -C /notes log)', 'command(git -C /notes push)']))
 })
 
-test('built-in Gemini models include Carbon, Neon and Helium', () => {
-  const gemini = options.list.filter((x) => x.provider === 'antigravity')
-  expect(gemini.map((x) => [x.id, x.name, x.model])).toEqual([
+test('built-in Antigravity models include Gemini and lowest-priority Claude 5.5 models', () => {
+  const antigravity = options.list.filter((x) => x.provider === 'antigravity')
+  expect(antigravity.map((x) => [x.id, x.name, x.model])).toEqual([
     ['gemini-carbon', 'Gemini Carbon', 'gemini-4-carbon-high'],
     ['gemini-neon', 'Gemini Neon', 'gemini-4-neon-high'],
-    ['gemini-helium', 'Gemini Helium', 'gemini-helium-medium']
+    ['gemini-helium', 'Gemini Helium', 'gemini-helium-medium'],
+    ['gemini-claude-opus', 'Opus 5.5 (Gemini)', 'claude-opus-5-5-medium'],
+    ['gemini-claude-sonnet', 'Sonnet 5.5 (Gemini)', 'claude-sonnet-5-5-medium']
   ])
-  expect(gemini.map((x) => [x.id, x.defaultEffort, x.efforts])).toEqual([
-    ['gemini-carbon', 'high', ['low', 'medium', 'high']],
-    ['gemini-neon', 'high', ['low', 'medium', 'high', 'xhigh']],
-    ['gemini-helium', 'medium', ['low', 'medium', 'high', 'xhigh']]
+  expect(antigravity.map((x) => [x.id, x.defaultEffort, x.efforts, 'quotaGroup' in x ? x.quotaGroup : undefined])).toEqual([
+    ['gemini-carbon', 'high', ['low', 'medium', 'high'], undefined],
+    ['gemini-neon', 'high', ['low', 'medium', 'high', 'xhigh'], undefined],
+    ['gemini-helium', 'medium', ['low', 'medium', 'high', 'xhigh'], undefined],
+    ['gemini-claude-opus', 'medium', ['low', 'medium', 'high'], 'claude'],
+    ['gemini-claude-sonnet', 'medium', ['low', 'medium', 'high'], 'claude']
   ])
+  const claudeOnGemini = antigravity.filter((x) => 'quotaGroup' in x && x.quotaGroup === 'claude')
+  expect(claudeOnGemini.every((x) => x.description.includes('Lowest priority'))).toBe(true)
   expect(options.list.every((x) => x.provider in options.providers && Boolean(x.description))).toBe(true)
 })
 
@@ -184,9 +198,60 @@ test('effort selects the matching Antigravity model variant', () => {
   expect(readModel('gemini-4-neon-high', 'xhigh')).toBe('gemini-4-neon-xhigh')
   expect(readModel('gemini-helium-medium', 'medium')).toBe('gemini-helium-medium')
   expect(readModel('gemini-helium-medium', 'high')).toBe('gemini-helium-high')
+  expect(readModel('claude-opus-5-5-medium')).toBe('claude-opus-5-5-medium')
+  expect(readModel('claude-opus-5-5-medium', 'low')).toBe('claude-opus-5-5-low')
+  expect(readModel('claude-opus-5-5-medium', 'high')).toBe('claude-opus-5-5-high')
+  expect(readModel('claude-sonnet-5-5-medium', 'low')).toBe('claude-sonnet-5-5-low')
+  expect(readModel('claude-sonnet-5-5-medium', 'high')).toBe('claude-sonnet-5-5-high')
 })
 
 test('an unsuccessful result is a failure', () => {
   expect(parser.parse('{"event":"result","result":{"status":"ERROR","error":"No quota"}}'))
     .toEqual([{ type: 'failed', error: 'No quota' }])
+})
+
+test('a card with attachments opens read-only access to its attachment folder only', () => {
+  const list = antigravityProvider.getArguments(
+    { ...REQUEST, attachmentFolder: '/data/attachments/7' },
+    options.providers.antigravity
+  )
+  expect(list).toEqual(expect.arrayContaining(['--add-dir', '/data/attachments/7']))
+  expect(list.filter((x) => x === '--settings')).toHaveLength(1)
+  const { allow, deny } = JSON.parse(list[list.indexOf('--settings') + 1]).permissions
+  expect(allow).toContain('read_file(/data/attachments/7)')
+  expect(deny).toContain('write_file(/data/attachments/7)')
+  // Still keeps normal code rules.
+  expect(allow).toContain('command(git diff)')
+})
+
+test('agentsFiles and agentsFull sessions get the right permission arguments and notes for Antigravity', () => {
+  const base: AgentRequest = {
+    ...REQUEST, servers: {}, closedTools: {}, folder: '/Users/me/Agents',
+    permissions: { deleteFiles: true, commit: false, push: false, publishArtifacts: false }
+  }
+
+  const filesArgs = antigravityProvider.getArguments({ ...base, agentsAccess: 'agentsFiles' }, options.providers.antigravity)
+  expect(filesArgs).toEqual(expect.arrayContaining(['--mode', 'accept-edits', '--sandbox']))
+  expect(filesArgs).not.toContain('--dangerously-skip-permissions')
+  const filesPrompt = filesArgs[filesArgs.indexOf('-p') + 1]
+  expect(filesPrompt).toContain('full file access inside the current folder')
+  expect(filesPrompt).toContain('never use BypassSandbox for rm or rmdir')
+  expect(filesPrompt).toContain('request_permission')
+  const filesPerms = JSON.parse(filesArgs[filesArgs.indexOf('--settings') + 1]).permissions
+  expect(filesPerms.allow).toEqual(expect.arrayContaining(['command(rm)', 'command(rmdir)']))
+  expect(filesPerms.deny).toEqual(expect.arrayContaining(['command(git -C)', 'command(git commit)', 'command(git push)']))
+  expect(filesPerms.deny).not.toContain('command(rm)')
+  expect(filesPerms.deny).not.toContain('command(rmdir)')
+
+  const fullArgs = antigravityProvider.getArguments(
+    { ...base, agentsAccess: 'agentsFull', permissions: { deleteFiles: true, commit: true, push: true, publishArtifacts: false } },
+    options.providers.antigravity
+  )
+  expect(fullArgs).toEqual(expect.arrayContaining(['--mode', 'auto', '--dangerously-skip-permissions']))
+  expect(fullArgs).not.toContain('--sandbox')
+  expect(fullArgs).not.toContain('--settings')
+  expect(fullArgs).not.toContain('accept-edits')
+  const fullPrompt = fullArgs[fullArgs.indexOf('-p') + 1]
+  expect(fullPrompt).toContain('full file and command permissions')
+  expect(fullPrompt).not.toContain('request_permission')
 })

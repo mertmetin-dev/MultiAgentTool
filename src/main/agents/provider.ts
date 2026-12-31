@@ -1,4 +1,4 @@
-import type { Effort, McpServer, PermissionRequest, Permissions, QuotaWindow, StepKind, StepState } from '../../shared/types'
+import type { AgentsAccess, Effort, McpServer, PermissionRequest, Permissions, QuotaWindow, StepKind, StepState } from '../../shared/types'
 import type { ToolAccess } from '../board/boardTools'
 import type { ProviderOptions } from './options'
 
@@ -13,10 +13,16 @@ export interface AgentAccess {
   granted?: PermissionRequest[]
   // Folders a session without a project or folder may read, search and inspect with git, but not change.
   readable?: string[]
+  // Elevated access mode chosen in the desktop UI for a session in the main folder. Null for all other sessions.
+  agentsAccess?: AgentsAccess | null
+  // Card attachment folder the agent may only read, never change.
+  attachmentFolder?: string | null
   // Files and folders the agent may change, relative to its folder. Null stands for the whole project.
   writable: string[] | null
   // Only matters when the agent may not change the whole project.
   canBuild: boolean
+  // The message came from the phone, so nothing that runs code of the project is open.
+  isRemoteLimited?: boolean
   // Tools of this app that only an orchestrator gets.
   orchestratorTools: string[]
 }
